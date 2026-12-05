@@ -1482,7 +1482,11 @@ def _pw_conf_filter_chain(
 
 
 def _speaker_chain_conf(physical_sink: str) -> str:
-    """The shipped speaker-chain template, playing into this machine's physical sink."""
+    """The shipped speaker-chain template, playing into this machine's physical sink.
+
+    Relative convolver `filename`s resolve beside the template, so the impulse
+    response ships next to it wherever the app is installed.
+    """
     template = SPEAKER_CHAIN_CONF.read_text()
     conf, count = re.subn(
         r'^(\s*target\.object\s*=\s*)"[^"]*"',
@@ -1492,7 +1496,11 @@ def _speaker_chain_conf(physical_sink: str) -> str:
     )
     if count != 1:
         raise OSError(f"{SPEAKER_CHAIN_CONF}: expected one target.object, found {count}")
-    return conf
+    return re.sub(
+        r'(\bfilename\s*=\s*)"([^"/][^"]*)"',
+        lambda match: f'{match.group(1)}"{SPEAKER_CHAIN_CONF.parent / match.group(2)}"',
+        conf,
+    )
 
 
 def _pw_conf_echo_cancel(
@@ -1615,7 +1623,7 @@ class PipelineManager:
     Spawns up to three PipeWire client processes:
       1. echo-cancel   (beamforming / AEC)   → optional intermediate source
       2. filter-chain   (DeepFilterNet)       → virtual mic
-      3. speaker-chain  (EQ / bass / stereo)  → virtual sink for speakers
+      3. speaker-chain  (FIR / dynamics)     → virtual sink for speakers
     """
 
     def __init__(self, config: dict):

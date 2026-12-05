@@ -93,7 +93,7 @@ echo "Installing $APP_NAME..."
 
 mkdir -p "$INSTALL_DIR"
 cp "$SCRIPT_DIR/clearvoice.py" "$INSTALL_DIR/clearvoice.py"
-cp "$SCRIPT_DIR/speaker-chain.conf" "$INSTALL_DIR/speaker-chain.conf"
+cp "$SCRIPT_DIR/speaker-chain.conf" "$SCRIPT_DIR/speaker-fir.wav" "$INSTALL_DIR/"
 chmod +x "$INSTALL_DIR/clearvoice.py"
 mkdir -p "$WIREPLUMBER_CONFIG_DIR" "$WIREPLUMBER_SCRIPT_DIR"
 cp "$SCRIPT_DIR/clearvoice-wireplumber.conf" \

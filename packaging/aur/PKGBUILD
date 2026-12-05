@@ -67,6 +67,7 @@ package() {
 
   install -Dm755 clearvoice.py "$pkgdir/usr/share/clearvoice/clearvoice.py"
   install -Dm644 speaker-chain.conf "$pkgdir/usr/share/clearvoice/speaker-chain.conf"
+  install -Dm644 speaker-fir.wav "$pkgdir/usr/share/clearvoice/speaker-fir.wav"
   install -Dm755 packaging/clearvoice.sh "$pkgdir/usr/bin/clearvoice"
 
   # WirePlumber loads fragments and scripts from $datadir for every user.

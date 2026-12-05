@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import re
 import tempfile
 import threading
 import time
@@ -1553,7 +1554,10 @@ def test_aec_reference_uses_physical_sink_when_speaker_chain_falls_back():
         conf = Path(runtime, "speaker-chain.conf")
         assert popen.call_args.args[0] == ["pipewire", "-c", str(conf)]
         assert 'target.object = "alsa_output.physical"' in conf.read_text()
-        assert "Equalizer8Band" in conf.read_text()
+        filenames = re.findall(r'\bfilename\s*=\s*"([^"]*)"', conf.read_text())
+        assert filenames
+        for filename in filenames:
+            assert Path(filename).is_absolute() and Path(filename).is_file()
 
     assert manager._playback_sink == "alsa_output.physical"
     set_default.assert_called_once_with(8)
