@@ -177,6 +177,7 @@ DEFAULT_CONFIG = {
     },
     "speaker_enhancement": {
         "enabled": True,
+        "virtual_bass": False,
     },
     "studio_voice": {
         "enabled": True,
@@ -1485,11 +1486,17 @@ def _pw_conf_filter_chain(
     )
 
 
-def _speaker_chain_conf(physical_sink: str) -> str:
+_VIRTUAL_BASS_BLOCK = re.compile(
+    r"^[ \t]*# virtual-bass: begin\n.*?^[ \t]*# virtual-bass: end\n", re.MULTILINE | re.DOTALL
+)
+
+
+def _speaker_chain_conf(physical_sink: str, virtual_bass: bool) -> str:
     """The shipped speaker-chain template, playing into this machine's physical sink.
 
     Relative convolver `filename`s resolve beside the template, so the impulse
-    response ships next to it wherever the app is installed.
+    response ships next to it wherever the app is installed. The template's two
+    `virtual-bass` blocks (nodes and links) are dropped unless `virtual_bass`.
     """
     template = SPEAKER_CHAIN_CONF.read_text()
     conf, count = re.subn(
@@ -1500,6 +1507,11 @@ def _speaker_chain_conf(physical_sink: str) -> str:
     )
     if count != 1:
         raise OSError(f"{SPEAKER_CHAIN_CONF}: expected one target.object, found {count}")
+    stripped, blocks = _VIRTUAL_BASS_BLOCK.subn("", conf)
+    if blocks != 2:
+        raise OSError(f"{SPEAKER_CHAIN_CONF}: expected two virtual-bass blocks, found {blocks}")
+    if not virtual_bass:
+        conf = stripped
     return re.sub(
         r'(\bfilename\s*=\s*)"([^"/][^"]*)"',
         lambda match: f'{match.group(1)}"{SPEAKER_CHAIN_CONF.parent / match.group(2)}"',
@@ -2000,10 +2012,11 @@ class PipelineManager:
             return
 
         pw_set_node_volume(physical_sink, 100)
-        log.info("Spawning speaker-chain process")
+        virtual_bass = self.config["speaker_enhancement"].get("virtual_bass", False)
+        log.info("Spawning speaker-chain process (virtual bass %s)", "on" if virtual_bass else "off")
         try:
             conf_path = RUNTIME_DIR / "speaker-chain.conf"
-            conf_path.write_text(_speaker_chain_conf(physical_sink))
+            conf_path.write_text(_speaker_chain_conf(physical_sink, virtual_bass))
             with open(RUNTIME_DIR / "speaker-chain.log", "a") as spk_log:
                 spk_log.write(
                     f"\n--- speaker-chain start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
@@ -3212,6 +3225,12 @@ class ClearVoiceTray:
         )
         self._mi_spk.connect("toggled", self._on_spk)
         m.append(self._mi_spk)
+        self._mi_vb = Gtk.CheckMenuItem(label="    Virtual Bass")
+        self._mi_vb.set_active(
+            self.config.get("speaker_enhancement", {}).get("virtual_bass", False)
+        )
+        self._mi_vb.connect("toggled", self._on_virtual_bass)
+        m.append(self._mi_vb)
 
         m.append(Gtk.SeparatorMenuItem())
 
@@ -3655,6 +3674,12 @@ class ClearVoiceTray:
         self.config["speaker_enhancement"]["enabled"] = item.get_active()
         save_config(self.config)
         if self.pipeline.running:
+            self._async_restart()
+
+    def _on_virtual_bass(self, item):
+        self.config.setdefault("speaker_enhancement", {})["virtual_bass"] = item.get_active()
+        save_config(self.config)
+        if self.pipeline.running and self.pipeline.spk_enabled:
             self._async_restart()
 
     def _on_quit(self, _item):

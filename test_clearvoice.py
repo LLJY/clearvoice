@@ -1570,6 +1570,17 @@ def test_aec_reference_uses_physical_sink_when_speaker_chain_falls_back():
     ) in manager._aec_link_pairs()
 
 
+def test_virtual_bass_branch_follows_the_setting():
+    off = clearvoice._speaker_chain_conf("alsa_output.physical", virtual_bass=False)
+    on = clearvoice._speaker_chain_conf("alsa_output.physical", virtual_bass=True)
+    assert "Saturator" not in off and "vb_" not in off
+    assert "Saturator" in on
+    assert '{ output = "vb_post:Out 1"  input = "mix_l:In 3" }' in on
+    for conf in (off, on):
+        assert 'target.object = "alsa_output.physical"' in conf
+        assert 'inputs  = [ "in_l:In" "in_r:In" ]' in conf
+
+
 def test_speaker_default_failure_falls_back_to_physical_and_stops_child():
     manager = clearvoice.PipelineManager(_config())
     manager._base_mic_node = "mic"
