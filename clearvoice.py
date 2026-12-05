@@ -500,53 +500,113 @@ def pw_wait_for_beamformed_source(
     return False, reason
 
 
-def pw_list_sources() -> list[dict]:
-    """Enumerate physical audio sources via pw-dump."""
-    try:
-        result = subprocess.run(
-            ["pw-dump"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env={**os.environ, "PIPEWIRE_REMOTE": "pipewire-0-manager"},
+def _is_physical_source(props: dict) -> bool:
+    """A capture device: an Audio/Source that is neither ClearVoice's own nor a monitor."""
+    name = props.get("node.name")
+    return (
+        props.get("media.class") == "Audio/Source"
+        and isinstance(name, str)
+        and not name.startswith("clearvoice")
+        and ".monitor" not in name
+    )
+
+
+def pw_list_sources() -> list[dict] | None:
+    """Physical audio sources; None when PipeWire cannot be queried."""
+    objects = pw_dump_objects(manager=True)
+    if objects is None:
+        return None
+    sources = []
+    for obj in objects:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = (obj.get("info") or {}).get("props") or {}
+        if not _is_physical_source(props):
+            continue
+        priority = props.get("priority.session")
+        sources.append(
+            {
+                "id": obj["id"],
+                "name": props["node.name"],
+                "description": props.get("node.description", props["node.name"]),
+                "priority": priority if isinstance(priority, int) else 0,
+            }
         )
-        if result.returncode != 0:
-            return []
-        objects = json.loads(result.stdout)
-        sources = []
-        for obj in objects:
-            if obj.get("type") != "PipeWire:Interface:Node":
-                continue
-            props = obj.get("info", {}).get("props", {})
-            if props.get("media.class") != "Audio/Source":
-                continue
-            name = props.get("node.name", "")
-            if name.startswith("clearvoice") or ".monitor" in name:
-                continue
-            sources.append(
-                {
-                    "id": obj["id"],
-                    "name": name,
-                    "description": props.get("node.description", name),
-                }
-            )
-        return sources
-    except Exception as exc:
-        log.error("Failed to enumerate sources: %s", exc)
-        return []
+    return sources
 
 
-def pw_get_default_source() -> str:
+# Base (hardware) mic gain ceilings, in percent, for mics whose codec boost only adds
+# noise. Keyed by the card's alsa.components prefix and the active input port; extra
+# loudness comes later from the noise filter's AGC. Framework Laptop 13 (AMD Ryzen AI
+# 300) webcam mic on the ALC285 internal-mic pin (generic profile, UCM off): 30% =
+# Internal Mic Boost 0 dB + Capture +28.5 dB; above that the boost adds 10-30 dB and clips.
+MIC_GAIN_LIMITS = {
+    ("HDA:10ec0285,f111000b", "analog-input-internal-mic"): 30,
+}
+
+
+def source_gain_limit(objects: list[dict], source: str) -> int | None:
+    """The MIC_GAIN_LIMITS ceiling for *source* on its active input port, if any."""
+    props = next(
+        (
+            (obj.get("info") or {}).get("props") or {}
+            for obj in objects
+            if obj.get("type") == "PipeWire:Interface:Node"
+            and ((obj.get("info") or {}).get("props") or {}).get("node.name") == source
+        ),
+        None,
+    )
+    if props is None:
+        return None
+    routes = next(
+        (
+            ((obj.get("info") or {}).get("params") or {}).get("Route") or []
+            for obj in objects
+            if obj.get("type") == "PipeWire:Interface:Device"
+            and obj.get("id") == props.get("device.id")
+        ),
+        [],
+    )
+    port = next(
+        (
+            route.get("name")
+            for route in routes
+            if isinstance(route, dict)
+            and route.get("direction") == "Input"
+            and route.get("device") == props.get("card.profile.device")
+        ),
+        None,
+    )
+    components = str(props.get("alsa.components", ""))
+    return next(
+        (
+            limit
+            for (prefix, limit_port), limit in MIC_GAIN_LIMITS.items()
+            if components.startswith(prefix) and port == limit_port
+        ),
+        None,
+    )
+
+
+def pw_source_gain_limit(source: str) -> int | None:
+    objects = pw_dump_objects(manager=True)
+    return None if objects is None else source_gain_limit(objects, source)
+
+
+def pw_get_configured_default_source() -> str | None:
+    """The default mic configured in WirePlumber, or None."""
     try:
         r = subprocess.run(
-            ["pactl", "get-default-source"],
+            ["pw-metadata", "-n", "default", "0", "default.configured.audio.source"],
             capture_output=True,
             text=True,
             timeout=3,
         )
-        return r.stdout.strip()
-    except Exception:
-        return ""
+        match = re.search(r"value:'(.*)' type:", r.stdout)
+        name = json.loads(match.group(1)).get("name") if match else None
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return None
+    return name if isinstance(name, str) and name else None
 
 
 def pw_get_default_sink() -> str:
@@ -773,16 +833,24 @@ class PipeWireMonitor:
     appears or disappears. Zero CPU when nothing changes.
     """
 
-    def __init__(self, on_state_change: callable, on_link_removed=None, on_route_change=None):
+    def __init__(
+        self,
+        on_state_change: callable,
+        on_link_removed=None,
+        on_route_change=None,
+        on_sources_change=None,
+    ):
         self.on_state_change = on_state_change
         self.on_link_removed = on_link_removed
         self.on_route_change = on_route_change
+        self.on_sources_change = on_sources_change
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._active = False
         self._enabled = False
         self._objects: dict[int, dict] = {}
         self._route_signature: frozenset | None = None
+        self._source_signature: frozenset | None = None
 
     @property
     def nodes_active(self) -> bool:
@@ -917,6 +985,17 @@ class PipeWireMonitor:
         ):
             GLib.idle_add(self.on_route_change)
         self._route_signature = route_signature
+
+        sources = frozenset(
+            props.get("node.name") for props in nodes.values() if _is_physical_source(props)
+        )
+        if (
+            self.on_sources_change
+            and self._source_signature is not None
+            and sources != self._source_signature
+        ):
+            GLib.idle_add(self.on_sources_change)
+        self._source_signature = sources
 
 
 def _route_signature(objects) -> frozenset:
@@ -1656,6 +1735,7 @@ class PipelineManager:
         self._lock = threading.Lock()
         self._demand_lock = threading.Lock()
         self._base_mic_node: str | None = None
+        self._input_gain_limit: int | None = None
         self._physical_sink: str | None = None
         self._playback_sink: str | None = None
         self._headphone_mode = False
@@ -1721,6 +1801,11 @@ class PipelineManager:
         return self.bf_enabled or self.aec_enabled
 
     @property
+    def input_gain_limit(self) -> int | None:
+        """Base gain ceiling of the mic being captured (MIC_GAIN_LIMITS), if any."""
+        return self._input_gain_limit
+
+    @property
     def spk_enabled(self) -> bool:
         return (
             self.config.get("speaker_enhancement", {}).get("enabled", False)
@@ -1767,29 +1852,68 @@ class PipelineManager:
 
     # ── Source Resolution ──
 
+    def _remember_system_default_source(self):
+        """Keep the user's own default mic, restored on stop and ranked first in Auto.
+
+        Reads WirePlumber's configured default, which stays ClearVoice's virtual mic
+        across restarts, so a fallback WirePlumber picks while a mic is gone never
+        replaces the user's choice.
+        """
+        configured = pw_get_configured_default_source()
+        if (
+            configured
+            and not configured.startswith("clearvoice")
+            and configured != self.config.get("previous_default_source")
+        ):
+            self.config["previous_default_source"] = configured
+            save_config(self.config)
+
+    def _pick_source(self, sources: list[dict]) -> str | None:
+        """The selected mic while it exists; else Auto: the user's default mic, else the
+        highest-priority one. None when no mic exists."""
+        available = {source["name"] for source in sources}
+        for name in (
+            self.config.get("source_device"),
+            self.config.get("previous_default_source"),
+        ):
+            if name in available:
+                return name
+        if not sources:
+            return None
+        return max(sources, key=lambda source: source.get("priority", 0))["name"]
+
     def _resolve_source(self) -> str | None:
         """Figure out which physical source to capture from."""
-        available = {s["name"] for s in pw_list_sources()}
-
+        sources = pw_list_sources()
         selected = self.config.get("source_device")
-        if selected:
-            if selected in available:
-                return selected
-            log.warning("Configured source %s not found, falling back", selected)
+        if sources is None:
+            # PipeWire could not be listed: trust the saved choices.
+            return selected or self.config.get("previous_default_source")
+        if selected and selected not in {source["name"] for source in sources}:
+            log.warning("Selected mic %s is unavailable; using Auto until it returns", selected)
+        return self._pick_source(sources)
 
-        # Auto: use current default unless it's our own node
-        current = pw_get_default_source()
-        if current and not current.startswith("clearvoice"):
-            if not available or current in available:
-                return current
+    def mic_source_changed(self) -> bool:
+        """Whether a mic coming or going changes the one ClearVoice should capture."""
+        if not self._running or not (self.nc_enabled or self.ec_needed):
+            return False
+        sources = pw_list_sources()
+        if sources is None:
+            return False
+        target = self._pick_source(sources)
+        if target == self._base_mic_node:
+            return False
+        log.info(
+            "Mic change: %s -> %s",
+            self._base_mic_node or "none",
+            target or "none (waiting for a mic)",
+        )
+        return True
 
-        # Fall back to stored previous
-        prev = self.config.get("previous_default_source")
-        if prev and prev in available:
-            return prev
-
-        # Last resort: first physical source
-        return next(iter(available), None)
+    @property
+    def mic_waiting(self) -> bool:
+        """Running with mic processing on, but no mic exists to capture."""
+        return self._running and (self.nc_enabled or self.ec_needed) and not self._base_mic_node
 
     # ── Output Route Resolution ──
 
@@ -1894,13 +2018,42 @@ class PipelineManager:
     def set_input_gain(self, percent: int) -> bool:
         percent = _clamp_percent(percent, DEFAULT_CONFIG["input_gain_percent"])
         self.config["input_gain_percent"] = percent
-        policy_set = self._publish_input_gain(percent)
         source = self._base_mic_node or self._resolve_source()
-        if source:
-            self._base_mic_node = source
-            volume_set = pw_set_node_volume(source, percent)
-            return policy_set and volume_set
-        return False
+        if not source:
+            return False
+        # Pipeline start owns the captured mic; one not captured yet gets its own ceiling.
+        limit = (
+            self._input_gain_limit
+            if source == self._base_mic_node
+            else pw_source_gain_limit(source)
+        )
+        if limit is not None:
+            percent = min(percent, limit)
+        policy_set = self._publish_input_gain(percent)
+        volume_set = pw_set_node_volume(source, percent)
+        return policy_set and volume_set
+
+    def refresh_input_gain_limit(self) -> bool:
+        """Re-read the captured mic's ceiling, which moves when its input port switches in
+        place, and reapply the base gain if it did. Returns whether it changed."""
+        with self._lock:
+            source = self._base_mic_node
+            if not self._running or not source:
+                return False
+            objects = pw_dump_objects(manager=True)
+            if objects is None:
+                return False
+            limit = source_gain_limit(objects, source)
+            if limit == self._input_gain_limit:
+                return False
+            log.info(
+                "Base mic gain ceiling for %s now %s",
+                source,
+                "none" if limit is None else f"{limit}%",
+            )
+            self._input_gain_limit = limit
+            self.set_input_gain(self.config["input_gain_percent"])
+            return True
 
     def set_output_gain(self, percent: int) -> bool:
         percent = _clamp_percent(percent, DEFAULT_CONFIG["output_gain_percent"])
@@ -2507,6 +2660,7 @@ class PipelineManager:
         self._generation += 1
         self._running = False
         self._base_mic_node = None
+        self._input_gain_limit = None
         self._playback_sink = None
         self._physical_sink = self._resolve_physical_sink()
         self._refresh_headphone_mode()
@@ -2533,11 +2687,12 @@ class PipelineManager:
             if self.nc_enabled and not stock_plugin_path:
                 return False, f"LADSPA plugin not found: {DEEPFILTER_SO}"
 
+            self._remember_system_default_source()
             source = self._resolve_source()
             if not source:
-                return False, "No audio source device found"
+                log.info("No microphone available; mic processing waits until one appears")
 
-        if self.bf_enabled:
+        if source and self.bf_enabled:
             private_aec_plugin = _private_aec_plugin_path()
             if private_aec_plugin is None:
                 return self._fail_start(
@@ -2578,13 +2733,6 @@ class PipelineManager:
             self._bluetooth_headset,
         )
 
-        # Remember current defaults so we can restore them
-        if needs_mic:
-            current_default = pw_get_default_source()
-            if current_default and not current_default.startswith("clearvoice"):
-                self.config["previous_default_source"] = current_default
-                save_config(self.config)
-
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 
         # Make the eventual AEC monitor use the selected playback route.
@@ -2592,8 +2740,11 @@ class PipelineManager:
         if self._shutdown_pending():
             return self._fail_start("Pipeline shutdown requested")
 
-        if needs_mic:
+        if source:
             self._base_mic_node = source
+            self._input_gain_limit = pw_source_gain_limit(source)
+            if self._input_gain_limit is not None:
+                log.info("Base mic gain capped at %d%% for %s", self._input_gain_limit, source)
             self._publish_lock_state(False)
             base_node_ready = self._publish_base_mic_node(source)
             input_gain_ready = self.set_input_gain(
@@ -2608,7 +2759,7 @@ class PipelineManager:
 
         try:
             # ── Stage 1: Echo-cancel (beamforming / AEC) ──
-            if self.ec_needed:
+            if source and self.ec_needed:
                 if self.nc_enabled:
                     ec_out_name = EC_SOURCE_NAME
                     ec_out_desc = EC_SOURCE_DESC
@@ -2667,7 +2818,7 @@ class PipelineManager:
                 final_node = ec_out_name
 
             # ── Stage 2: Filter-chain (DeepFilterNet) ──
-            if self.nc_enabled:
+            if source and self.nc_enabled:
                 fc_target = EC_SOURCE_NAME if self.ec_needed else source
                 if not stock_plugin_path:
                     return self._fail_start(
@@ -2681,7 +2832,7 @@ class PipelineManager:
                 final_node = VIRTUAL_MIC_NAME
 
             # ── Stage 3: Set mic as default + configured output gain ──
-            if needs_mic:
+            if source:
                 output_gain = (
                     100
                     if self.config["lock_output_volume"]
@@ -2694,13 +2845,13 @@ class PipelineManager:
                     )
                 if self.config["lock_base_mic_audio"] and not output_gain_ready:
                     return self._fail_start("Could not prepare ClearVoice output gain lock")
-            else:
+            elif not needs_mic:
                 self._restore_previous_default_source()
 
-            lock_state = self.config["lock_base_mic_audio"] if needs_mic else False
+            lock_state = self.config["lock_base_mic_audio"] if source else False
             if not self._publish_lock_state(lock_state):
                 return self._fail_start("Could not publish base mic audio lock policy")
-            output_lock = self.config["lock_output_volume"] if needs_mic else False
+            output_lock = self.config["lock_output_volume"] if source else False
             if not self._publish_output_volume_lock(output_lock):
                 return self._fail_start("Could not publish ClearVoice volume lock")
 
@@ -2732,6 +2883,7 @@ class PipelineManager:
         if restore_defaults:
             self._restore_previous_defaults()
         self._base_mic_node = None
+        self._input_gain_limit = None
         self._playback_sink = None
         self._running = False
         if not was_transitioning:
@@ -2745,6 +2897,7 @@ class PipelineManager:
         self._kill_all()
         self._restore_previous_defaults()
         self._base_mic_node = None
+        self._input_gain_limit = None
         self._playback_sink = None
         return False, msg
 
@@ -3043,6 +3196,8 @@ class ClearVoiceTray:
         self._route_probe_pending = False
         self._route_restart_pending = False
         self._route_event_pending = False
+        self._mic_event_pending = False
+        self._mic_event_deferred = False
         self._health_restart_pending = False
         self._quitting = False
         self._enable_converge_lock = threading.Lock()
@@ -3081,6 +3236,7 @@ class ClearVoiceTray:
             on_state_change=self._on_pw_state_change,
             on_link_removed=self.pipeline._request_mic_reconcile,
             on_route_change=self._on_route_event,
+            on_sources_change=self._on_mic_event,
         )
         self._pw_monitor.start()
 
@@ -3333,7 +3489,10 @@ class ClearVoiceTray:
             return
 
     def _finish_enabled_converge(self, enabled: bool, ok: bool, msg: str):
-        if self._quitting or bool(self.config.get("enabled", True)) != enabled:
+        if self._quitting:
+            return False
+        self._replay_mic_event()
+        if bool(self.config.get("enabled", True)) != enabled:
             return False
         if ok and self.pipeline.running != enabled:
             return False
@@ -3351,7 +3510,7 @@ class ClearVoiceTray:
         for child in submenu.get_children():
             submenu.remove(child)
 
-        sources = pw_list_sources()
+        sources = pw_list_sources() or []
         current = self.config.get("source_device")
         grp = []
 
@@ -3450,8 +3609,13 @@ class ClearVoiceTray:
         box.set_margin_bottom(12)
 
         scales = {}
+        input_limit = self.pipeline.input_gain_limit
         for label_text, key in [
-            ("Base Mic Gain", "input_gain_percent"),
+            (
+                "Base Mic Gain"
+                + (f" (max {input_limit}% on this mic)" if input_limit is not None else ""),
+                "input_gain_percent",
+            ),
             ("ClearVoice Mic Output Gain", "output_gain_percent"),
             ("Speaker Gain", "speaker_gain_percent"),
             ("Headphone Gain", "headphone_gain_percent"),
@@ -3460,12 +3624,15 @@ class ClearVoiceTray:
             label = Gtk.Label(label=label_text)
             label.set_xalign(0)
             hbox.pack_start(label, False, False, 0)
+            upper = (
+                input_limit if key == "input_gain_percent" and input_limit is not None else 100
+            )
             scale = Gtk.Scale(
                 orientation=Gtk.Orientation.HORIZONTAL,
                 adjustment=Gtk.Adjustment(
-                    value=self.config[key],
+                    value=min(self.config[key], upper),
                     lower=0,
-                    upper=100,
+                    upper=upper,
                     step_increment=1,
                     page_increment=10,
                 ),
@@ -3480,9 +3647,13 @@ class ClearVoiceTray:
             box.add(hbox)
             scales[key] = scale
 
+        input_shown = int(scales["input_gain_percent"].get_value())
         dialog.show_all()
         if dialog.run() == Gtk.ResponseType.OK:
             input_gain = int(scales["input_gain_percent"].get_value())
+            if input_gain == input_shown:
+                # Untouched (maybe clamped to this mic's ceiling): keep the saved setting.
+                input_gain = self.config["input_gain_percent"]
             output_gain = (
                 100
                 if self.config["lock_output_volume"]
@@ -3760,6 +3931,7 @@ class ClearVoiceTray:
             return False
         if route_restart:
             self._route_restart_pending = False
+        self._replay_mic_event()
         if ok is None:
             return False
         self._update_icon()
@@ -3780,6 +3952,8 @@ class ClearVoiceTray:
     def _on_route_event_timeout(self):
         self._route_event_pending = False
         self._on_route_tick()
+        # A route change can switch the mic's input port in place (new gain ceiling).
+        self._on_mic_event()
         return False
 
     def _on_route_tick(self):
@@ -3820,6 +3994,44 @@ class ClearVoiceTray:
             self._async_restart(route_restart=True)
         return False
 
+    def _on_mic_event(self):
+        """A mic appeared or vanished: re-pick the capture source soon, coalescing bursts."""
+        if not self._quitting and not self._mic_event_pending:
+            self._mic_event_pending = True
+            GLib.timeout_add(ROUTE_EVENT_DEBOUNCE_MS, self._on_mic_event_timeout)
+        return False
+
+    def _on_mic_event_timeout(self):
+        self._mic_event_pending = False
+        if self._quitting or not self.config.get("enabled", True):
+            return False
+        if (
+            self.pipeline.transitioning
+            or self._route_restart_pending
+            or self._enable_converge_running
+        ):
+            # A start in flight (stopped meanwhile) may pick the old mic; re-check after.
+            self._mic_event_deferred = True
+            return False
+        if not self.pipeline.running:
+            return False
+
+        def _probe():
+            if self.pipeline.mic_source_changed():
+                GLib.idle_add(self._async_restart)
+                return
+            self.pipeline.refresh_input_gain_limit()
+            # Same mic, possibly a new node object (profile switch): relink it.
+            self.pipeline._request_mic_reconcile()
+
+        threading.Thread(target=_probe, daemon=True).start()
+        return False
+
+    def _replay_mic_event(self):
+        if self._mic_event_deferred:
+            self._mic_event_deferred = False
+            self._on_mic_event()
+
     def _update_icon(self, nodes_active: bool = False):
         if not self.pipeline.running:
             icon = ICON_OFF
@@ -3853,7 +4065,10 @@ class ClearVoiceTray:
             if self.pipeline.bluetooth_headset:
                 parts.append("BT")
             tag = "+".join(parts) or "enabled"
-            state = "Processing" if nodes_active else "Standby"
+            if self.pipeline.mic_waiting:
+                state = "Waiting for mic"
+            else:
+                state = "Processing" if nodes_active else "Standby"
             self._mi_status.set_label(f"{state} [{tag}]")
         else:
             self._mi_status.set_label("Off")

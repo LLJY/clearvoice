@@ -25,6 +25,8 @@ def _bare_tray(manager):
     tray._route_probe_pending = False
     tray._route_restart_pending = False
     tray._route_event_pending = False
+    tray._mic_event_pending = False
+    tray._mic_event_deferred = False
     tray._health_restart_pending = False
     tray._quitting = False
     tray._enable_converge_lock = threading.Lock()
@@ -1082,6 +1084,7 @@ def test_beamforming_preflight_failure_fails_open_without_changing_preferences()
                 "pw_list_sources",
                 return_value=[{"name": "mic", "id": 1, "description": "Mic"}],
             ),
+            patch.object(clearvoice, "pw_get_configured_default_source", return_value=None),
             patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
             patch.object(clearvoice, "pw_get_default_sink", return_value="sink"),
             patch.object(
@@ -1140,6 +1143,7 @@ def test_beamforming_accepts_pipewire_point_releases_only_within_series():
                     "pw_list_sources",
                     return_value=[{"name": "mic", "id": 1, "description": "Mic"}],
                 ),
+                patch.object(clearvoice, "pw_get_configured_default_source", return_value=None),
                 patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
                 patch.object(clearvoice, "pw_get_default_sink", return_value="sink"),
                 patch.object(
@@ -1782,6 +1786,85 @@ def test_policy_and_gain_setters_propagate_failures():
         assert not manager.set_lock_base_mic_audio(True)
 
 
+def test_framework_internal_mic_base_gain_is_capped_on_that_port_only():
+    def graph(components, port):
+        return [
+            {
+                "id": 61,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "params": {
+                        "Route": [
+                            {"name": port, "direction": "Input", "device": 0},
+                            {"name": "analog-output-speaker", "direction": "Output", "device": 3},
+                        ]
+                    }
+                },
+            },
+            {
+                "id": 70,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": "mic",
+                        "device.id": 61,
+                        "card.profile.device": 0,
+                        "alsa.components": components,
+                    }
+                },
+            },
+        ]
+
+    framework = "HDA:10ec0285,f111000b,00100002"
+    for components, port, limit in (
+        (framework, "analog-input-internal-mic", 30),
+        (framework, "analog-input-headset-mic", None),  # a headset on the combo jack
+        ("HDA:10ec0257,17aa22e8,00100302", "analog-input-internal-mic", None),
+    ):
+        with patch.object(clearvoice, "pw_dump_objects", return_value=graph(components, port)):
+            assert clearvoice.pw_source_gain_limit("mic") == limit
+
+    manager = clearvoice.PipelineManager(_config())
+    manager._running = True
+    manager._base_mic_node = "mic"
+    manager._input_gain_limit = 30
+    with (
+        patch.object(clearvoice, "wp_set_setting", return_value=True) as setting,
+        patch.object(clearvoice, "pw_set_node_volume", return_value=True) as volume,
+    ):
+        assert manager.set_input_gain(100)
+        setting.assert_called_once_with("clearvoice.base-mic-gain", "0.30")
+        volume.assert_called_once_with("mic", 30)
+        assert manager.config["input_gain_percent"] == 100  # other mics keep the setting
+
+        # The captured mic's port switches in place (jack headset): the ceiling follows.
+        with patch.object(
+            clearvoice,
+            "pw_dump_objects",
+            return_value=graph(framework, "analog-input-headset-mic"),
+        ):
+            assert manager.refresh_input_gain_limit()
+            assert not manager.refresh_input_gain_limit()
+        assert manager.input_gain_limit is None
+        assert volume.call_args.args == ("mic", 100)
+
+        # Stopped: a mic that is not captured gets its own ceiling and is not claimed.
+        manager._running = False
+        manager._base_mic_node = None
+        manager._input_gain_limit = None
+        with (
+            patch.object(manager, "_resolve_source", return_value="mic"),
+            patch.object(
+                clearvoice,
+                "pw_dump_objects",
+                return_value=graph(framework, "analog-input-internal-mic"),
+            ),
+        ):
+            assert manager.set_input_gain(70)
+        assert volume.call_args.args == ("mic", 30)
+        assert manager._base_mic_node is None
+
+
 def test_default_source_failure_unlocks_kills_and_restores():
     events = []
 
@@ -1825,7 +1908,8 @@ def test_default_source_failure_unlocks_kills_and_restores():
                 "pw_list_sources",
                 return_value=[{"name": "mic", "id": 1, "description": "Mic"}],
             ),
-            patch.object(clearvoice, "pw_get_default_source", return_value="mic"),
+            patch.object(clearvoice, "pw_get_configured_default_source", return_value="mic"),
+            patch.object(clearvoice, "pw_source_gain_limit", return_value=None),
             patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
             patch.object(clearvoice, "pw_get_default_sink", return_value="sink"),
             patch.object(
@@ -2292,6 +2376,7 @@ def test_monitor_signals_route_changes_but_not_volume_or_clearvoice_nodes():
 def test_route_events_coalesce_into_one_probe():
     tray = _bare_tray(clearvoice.PipelineManager(_config()))
     tray._on_route_tick = Mock(return_value=True)
+    tray._on_mic_event = Mock()
     with patch.object(clearvoice.GLib, "timeout_add") as timeout_add:
         for _ in range(3):
             tray._on_route_event()
@@ -2300,8 +2385,142 @@ def test_route_events_coalesce_into_one_probe():
         assert delay == clearvoice.ROUTE_EVENT_DEBOUNCE_MS
         assert callback() is False
         tray._on_route_tick.assert_called_once_with()
+        tray._on_mic_event.assert_called_once_with()  # an input port may have moved
         tray._on_route_event()
         assert timeout_add.call_count == 2
+
+
+def _source(name, node_id, volume=1.0):
+    return {
+        "id": node_id,
+        "type": "PipeWire:Interface:Node",
+        "info": {
+            "props": {"node.name": name, "media.class": "Audio/Source"},
+            "params": {"Props": [{"volume": volume}]},
+        },
+    }
+
+
+def test_monitor_signals_mics_coming_and_going_but_not_volume_or_clearvoice_nodes():
+    on_sources = Mock()
+    monitor = clearvoice.PipeWireMonitor(Mock(), on_sources_change=on_sources)
+
+    def diff(objects):
+        monitor._check_diff(json.dumps(objects).encode())
+        fired = on_sources.call_count
+        on_sources.reset_mock()
+        return fired
+
+    with patch.object(clearvoice.GLib, "idle_add", side_effect=lambda fn, *args: fn(*args)):
+        assert diff([_source("alsa_input.mic", 70)]) == 0
+        assert diff([_source("alsa_input.mic", 70, volume=0.5)]) == 0
+        assert diff([_source(clearvoice.VIRTUAL_MIC_NAME, 71)]) == 0
+        assert diff([_source("bluez_input.headset", 72)]) == 1
+        assert diff([{"id": 70, "type": None, "info": None}]) == 1
+        assert diff([{"id": 71, "type": None, "info": None}]) == 0
+
+
+def test_selected_mic_falls_back_to_auto_and_is_restored_when_it_returns():
+    config = _config()
+    config["source_device"] = "usb"
+    config["previous_default_source"] = "internal"
+    manager = clearvoice.PipelineManager(config)
+    manager._running = True
+    manager._base_mic_node = "usb"
+    usb = {"name": "usb", "priority": 50}
+    internal = {"name": "internal", "priority": 100}
+    jack = {"name": "jack", "priority": 300}
+
+    def mic_after(*sources):
+        """False when the running mic stays; else the mic a restart switches to."""
+        with patch.object(clearvoice, "pw_list_sources", return_value=list(sources)):
+            if not manager.mic_source_changed():
+                return False
+            manager._base_mic_node = manager._resolve_source()
+            return manager._base_mic_node
+
+    assert mic_after(usb, internal, jack) is False
+    assert mic_after(internal, jack) == "internal"  # unplugged: Auto, the user's default first
+    assert mic_after(jack) == "jack"  # then the highest-priority mic
+    assert mic_after(internal, jack) == "internal"
+    assert mic_after(usb, internal, jack) == "usb"  # the selected mic is back
+    assert mic_after() is None and manager.mic_waiting  # no mic: wait
+    assert mic_after() is False
+    with patch.object(clearvoice, "pw_list_sources", return_value=None):
+        assert not manager.mic_source_changed()  # PipeWire unreachable: keep the graph
+
+
+def test_start_without_any_mic_waits_instead_of_failing():
+    config = _config()
+    config["speaker_enhancement"]["enabled"] = False
+    config["beamforming"]["enabled"] = True
+    manager = clearvoice.PipelineManager(config)
+    manager._started_once = True
+    with tempfile.TemporaryDirectory() as runtime:
+        with (
+            patch.object(clearvoice, "RUNTIME_DIR", Path(runtime)),
+            patch.object(clearvoice, "find_ladspa_plugin", return_value="/tmp/plugin.so"),
+            patch.object(clearvoice, "pw_list_sources", return_value=[]),
+            patch.object(
+                clearvoice, "pw_get_configured_default_source", return_value="alsa_input.usb"
+            ),
+            patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
+            patch.object(clearvoice, "pw_get_default_sink", return_value="sink"),
+            patch.object(
+                clearvoice, "pw_get_sink_active_port", return_value="analog-output-speaker"
+            ),
+            patch.object(manager, "_start_playback_output"),
+            patch.object(clearvoice, "wp_set_setting", return_value=True) as setting,
+            patch.object(clearvoice, "pw_set_default_source") as set_default,
+            patch.object(clearvoice, "save_config"),
+            patch.object(clearvoice.subprocess, "Popen") as popen,
+        ):
+            assert manager.start()[0]
+
+    assert manager.running and manager.mic_waiting
+    popen.assert_not_called()
+    set_default.assert_not_called()
+    assert config["previous_default_source"] == "alsa_input.usb"
+    assert ("clearvoice.lock-base-mic-audio", "false") in [
+        call.args for call in setting.call_args_list
+    ]
+    with patch.object(
+        clearvoice, "pw_list_sources", return_value=[{"name": "alsa_input.usb"}]
+    ):
+        assert manager.mic_source_changed()
+
+
+def test_mic_event_during_a_restart_or_start_is_rechecked_when_it_finishes():
+    manager = clearvoice.PipelineManager(_config())
+    tray = _bare_tray(manager)
+    tray._async_restart = Mock()
+    with (
+        patch.object(clearvoice.GLib, "timeout_add", side_effect=lambda _delay, fn: fn()),
+        patch.object(clearvoice.GLib, "idle_add", side_effect=lambda fn, *args: fn(*args)),
+        patch.object(
+            clearvoice.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)
+        ),
+        patch.object(manager, "mic_source_changed", return_value=True),
+    ):
+        # Mid-restart the pipeline is stopped: the event must still be kept.
+        manager._running = False
+        manager._transitioning = True
+        tray._on_mic_event()
+        tray._async_restart.assert_not_called()
+        manager._running = True
+        manager._transitioning = False
+        tray._finish_async_restart(True, "ok", False)
+        tray._async_restart.assert_called_once_with()
+
+        # Same while ClearVoice is being enabled.
+        manager._running = False
+        tray._enable_converge_running = True
+        tray._on_mic_event()
+        manager._running = True
+        tray._enable_converge_running = False
+        tray._finish_enabled_converge(True, True, "")
+    assert tray._async_restart.call_count == 2
+
 
 def _launch_running_filter_chain(manager, runtime: Path, model: str):
     """Run the real launcher with only the child process and node wait mocked."""
