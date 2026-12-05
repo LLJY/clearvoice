@@ -131,6 +131,10 @@ MIC_PRESETS = {
         "label": "Dual 60mm (ThinkPad/Dell)",
         "geometry": "-0.03,0,0,0.03,0,0",
     },
+    "laptop-dual-75mm": {
+        "label": "Dual 75mm (Framework 13)",
+        "geometry": "-0.0375,0,0,0.0375,0,0",
+    },
     "laptop-dual-40mm": {
         "label": "Dual 40mm (Compact)",
         "geometry": "-0.02,0,0,0.02,0,0",

@@ -205,6 +205,8 @@ def test_mic_geometry_serializes_two_points_canonically():
         "[[-0.03,0.0,0.0],[0.03,0.0,0.0]]"
     )
     assert "laptop-triple-linear" not in clearvoice.MIC_PRESETS
+    for preset in clearvoice.MIC_PRESETS.values():
+        clearvoice.serialize_mic_geometry(preset["geometry"])
     assert clearvoice.DEFAULT_CONFIG["beamforming"]["preset"] == "laptop-dual-50mm"
 
 
