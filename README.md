@@ -66,14 +66,28 @@ Noise Model in the tray.
 
 ### Arch Linux
 
-The package builds ClearVoice, the private beamformer and the constant-latency plugin. It
-does not include the NPU backend: run `./build-npu.sh` from a checkout for that.
+Each [release](https://github.com/LLJY/clearvoice/releases/latest) has prebuilt packages
+of ClearVoice, the private beamformer and the constant-latency plugin, built for
+PipeWire 1.6.x:
+
+| Package | CPU |
+|---|---|
+| `clearvoice-<version>-x86_64.pkg.tar.zst` | any x86-64 |
+| `clearvoice-<version>-x86_64-znver5.pkg.tar.zst` | Zen 5: Ryzen AI 300, Ryzen AI Max, Ryzen 9000 |
+
+They do not include the NPU backend: run `./build-npu.sh` from a checkout for that.
 
 ```bash
 paru -S libdeep_filter_ladspa-bin    # stock DeepFilterNet LADSPA, from the AUR
+sudo pacman -U ./clearvoice-*-x86_64.pkg.tar.zst   # downloaded from the release
+systemctl --user restart wireplumber pipewire-pulse   # load the ClearVoice policy once
+```
+
+To build the package yourself, optimized for the CPU your `makepkg.conf` names:
+
+```bash
 git clone https://github.com/LLJY/clearvoice && cd clearvoice/packaging/aur/clearvoice
 makepkg -si
-systemctl --user restart wireplumber pipewire-pulse   # load the ClearVoice policy once
 ```
 
 `packaging/aur/clearvoice-git` builds the latest `master` instead. ClearVoice starts at

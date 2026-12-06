@@ -22,8 +22,16 @@ systemctl --user restart wireplumber pipewire-pulse   # load the ClearVoice poli
 
 To publish to the AUR, copy a package directory's `PKGBUILD`, `clearvoice.install` and
 `.SRCINFO` into its AUR git repo. After editing a PKGBUILD, regenerate `.SRCINFO` with
-`makepkg --printsrcinfo > .SRCINFO`. For a new release, bump `pkgver` in
-`clearvoice/PKGBUILD` and pin the tarball with `updpkgsums`.
+`makepkg --printsrcinfo > .SRCINFO`.
+
+## Releasing
+
+1. Bump `pkgver` in `clearvoice/PKGBUILD`, push the `v<pkgver>` tag, and pin the tarball
+   with `updpkgsums`.
+2. Build the prebuilt packages: `./release-packages.sh OUTDIR` builds `clearvoice/PKGBUILD`
+   twice with this system's `makepkg.conf`, once for any x86-64 CPU and once for Zen 5
+   (`-znver5` suffix), and writes `SHA256SUMS`.
+3. Attach them to the release: `gh release upload v<pkgver> OUTDIR/*`.
 
 ## What they build
 
@@ -31,7 +39,7 @@ To publish to the AUR, copy a package directory's `PKGBUILD`, `clearvoice.instal
 - the private legacy-WebRTC beamformer for the installed PipeWire 1.6.x series
   (`/usr/lib/clearvoice/spa-0.2/`)
 - the ClearVoice constant-latency LADSPA plugin with its DFN3-LL and FastEnhancer
-  models (`/usr/lib/clearvoice/ladspa/`), compiled with `-C target-cpu=native`
+  models (`/usr/lib/clearvoice/ladspa/`), optimized for the CPU in `makepkg.conf`
 - the WirePlumber base-mic lock policy (`/usr/share/wireplumber/`)
 - application and autostart entries (`/usr/share/applications/`, `/etc/xdg/autostart/`)
 
@@ -39,9 +47,9 @@ The build needs network access: it clones PipeWire and DeepFilterNet at pinned
 commits, downloads the FastEnhancer models (SHA-256 verified) and the Python
 wheels used to export the DFN3-LL models. Expect several minutes.
 
-The XDNA2 NPU backend (`dfn3-ll-npu`) is not packaged: it compiles against the machine's
-NPU at build time. Run `./build-npu.sh` from a checkout; the packaged app picks it up from
-`~/.local/lib/clearvoice/npu`.
+The XDNA2 NPU backend (`dfn3-ll-npu`) is not packaged: its build compiles a private XRT
+and the IRON / MLIR-AIE toolchain. Run `./build-npu.sh` from a checkout; the packaged app
+picks it up from `~/.local/lib/clearvoice/npu`.
 
 Rebuild the package after PipeWire moves to a new major.minor series; the
 beamformer is pinned per series.

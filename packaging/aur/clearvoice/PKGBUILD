@@ -43,8 +43,8 @@ build() {
   CLEARVOICE_SPA_DIR="$stage/usr/lib/clearvoice/spa-0.2" \
     ./build-beamformer.sh
 
-  # makepkg exports RUSTFLAGS, which replaces plugin/.cargo/config.toml's flags.
-  RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" \
+  # The plugin is optimized for the CPU in makepkg.conf: its RUSTFLAGS replace
+  # plugin/.cargo/config.toml's target-cpu=native, as its CFLAGS set the beamformer's.
   CLEARVOICE_PLUGIN_DIR="$stage/usr/lib/clearvoice/ladspa" \
     ./build-plugin.sh
 }
