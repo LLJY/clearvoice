@@ -16,13 +16,21 @@ fn main() {
     }
 }
 
+const USAGE: &str = "usage: cv-bench dfn3-ll | dfn3-ll-int8 | dfn3-ll-npu | fastenhancer-b | fastenhancer-s \
+                     | fastenhancer-m [--cadence]";
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let backend = args.next();
+    // --cadence: process one hop per hop of wall time, as the plugin does, and report
+    // process CPU; a hot loop understates the per-hop cost of a real-time stream.
+    let cadence = match args.next().as_deref() {
+        None => false,
+        Some("--cadence") => true,
+        Some(_) => return Err(USAGE.to_owned()),
+    };
     if args.next().is_some() {
-        return Err(
-            "usage: cv-bench dfn3-ll | dfn3-ll-int8 | fastenhancer-b | fastenhancer-s | fastenhancer-m".to_owned(),
-        );
+        return Err(USAGE.to_owned());
     }
     let backend_name = backend.as_deref().unwrap_or("");
     let construction_start = Instant::now();
@@ -33,12 +41,7 @@ fn run() -> Result<(), String> {
         "fastenhancer-b" => Box::new(FastEnhancer::new_b()?),
         "fastenhancer-s" => Box::new(FastEnhancer::new_s()?),
         "fastenhancer-m" => Box::new(FastEnhancer::new_m()?),
-        _ => {
-            return Err(
-                "usage: cv-bench dfn3-ll | dfn3-ll-int8 | fastenhancer-b | fastenhancer-s | fastenhancer-m"
-                    .to_owned(),
-            );
-        }
+        _ => return Err(USAGE.to_owned()),
     };
     let hop = backend.hop();
     let delay = backend.delay();
@@ -63,13 +66,21 @@ fn run() -> Result<(), String> {
     for frame in signal[..warmup_samples].chunks_exact(hop) {
         backend.process(frame, &mut output)?;
     }
+    let hop_period = std::time::Duration::from_secs_f64(hop as f64 / SAMPLE_RATE as f64);
+    let cpu_start = process_cpu_seconds()?;
     let measured_start = Instant::now();
+    let mut next_hop = measured_start;
     for frame in signal[warmup_samples..].chunks_exact(hop) {
+        if cadence {
+            next_hop += hop_period;
+            std::thread::sleep(next_hop.saturating_duration_since(Instant::now()));
+        }
         let started = Instant::now();
         backend.process(frame, &mut output)?;
         timings_ms.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     let measured_elapsed = measured_start.elapsed();
+    let cpu_seconds = process_cpu_seconds()? - cpu_start;
 
     timings_ms.sort_unstable_by(f64::total_cmp);
     let p50 = percentile(&timings_ms, 0.50);
@@ -110,7 +121,31 @@ fn run() -> Result<(), String> {
         WARMUP_SECONDS
     );
     println!("RTF={rtf:.4} (measured audio={measured_audio_seconds:.1} s)");
+    println!(
+        "process CPU={:.2}% of one core ({:.1} us/hop{})",
+        100.0 * cpu_seconds / measured_elapsed.as_secs_f64(),
+        1e6 * cpu_seconds / timings_ms.len() as f64,
+        if cadence { ", real-time cadence" } else { ", hot loop" }
+    );
     Ok(())
+}
+
+/// utime + stime of every thread in this process, from /proc/self/stat (USER_HZ ticks).
+fn process_cpu_seconds() -> Result<f64, String> {
+    let stat = std::fs::read_to_string("/proc/self/stat")
+        .map_err(|error| format!("could not read /proc/self/stat: {error}"))?;
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    let ticks = |index: usize| -> Result<f64, String> {
+        fields
+            .get(index)
+            .and_then(|value| value.parse::<f64>().ok())
+            .ok_or_else(|| "unexpected /proc/self/stat format".to_owned())
+    };
+    // Fields after the command: state is 0, utime 11, stime 12; USER_HZ is 100 on Linux.
+    Ok((ticks(11)? + ticks(12)?) / 100.0)
 }
 
 fn percentile(sorted: &[f64], percentile: f64) -> f64 {
