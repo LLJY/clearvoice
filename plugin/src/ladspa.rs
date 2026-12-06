@@ -50,6 +50,8 @@ pub struct Descriptor {
 unsafe impl Sync for Descriptor {}
 
 struct PluginSpec {
+    /// ClearVoice model id (`noise_cancellation.model`).
+    model: &'static str,
     label: &'static std::ffi::CStr,
     factory: fn() -> BackendFactory,
     port_count: c_ulong,
@@ -162,17 +164,57 @@ const fn descriptor(
 
 const DFN_CONTROL_DEFAULTS: [f32; 5] = [100.0, -15.0, 35.0, 35.0, 0.0];
 
-static DFN_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_dfn3_ll_mono",
-    factory: crate::backend::dfn::DfnBackend::factory,
-    port_count: 9,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 5,
-    control_defaults: &DFN_CONTROL_DEFAULTS,
-    bypass_control: Some(0),
-};
+/// A DFN3-LL-family spec: the 9-port layout with the five DFN controls.
+const fn dfn_spec(
+    model: &'static str,
+    label: &'static std::ffi::CStr,
+    factory: fn() -> BackendFactory,
+) -> PluginSpec {
+    let port_descriptors: &'static [c_int; 9] = &PORT_DESCRIPTORS;
+    let port_names: &'static [*const c_char; 9] = &PORT_NAMES;
+    let port_range_hints: &'static [PortRangeHint; 9] = &PORT_HINTS;
+    PluginSpec {
+        model,
+        label,
+        factory,
+        port_count: 9,
+        port_descriptors: port_descriptors.as_ptr(),
+        port_names: port_names.as_ptr(),
+        port_range_hints: port_range_hints.as_ptr(),
+        backend_control_count: 5,
+        control_defaults: &DFN_CONTROL_DEFAULTS,
+        bypass_control: Some(0),
+    }
+}
+
+/// A FastEnhancer spec: the 4-port layout, no backend controls.
+const fn fastenhancer_spec(
+    model: &'static str,
+    label: &'static std::ffi::CStr,
+    factory: fn() -> BackendFactory,
+) -> PluginSpec {
+    let port_descriptors: &'static [c_int; 9] = &PORT_DESCRIPTORS;
+    let port_names: &'static [*const c_char; 9] = &PORT_NAMES;
+    let port_range_hints: &'static [PortRangeHint; 9] = &PORT_HINTS;
+    PluginSpec {
+        model,
+        label,
+        factory,
+        port_count: 4,
+        port_descriptors: port_descriptors.as_ptr(),
+        port_names: port_names.as_ptr(),
+        port_range_hints: port_range_hints.as_ptr(),
+        backend_control_count: 0,
+        control_defaults: &[],
+        bypass_control: None,
+    }
+}
+
+static DFN_SPEC: PluginSpec = dfn_spec(
+    "dfn3-ll",
+    c"clearvoice_dfn3_ll_mono",
+    crate::backend::dfn::DfnBackend::factory,
+);
 
 // Fixed local LADSPA ID 0xC1EA03 (below LADSPA hosts' 0x1000000 limit).
 static DFN_DESCRIPTOR: Descriptor = descriptor(
@@ -181,17 +223,11 @@ static DFN_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice DeepFilterNet3-LL (constant latency)",
 );
 
-static FASTENHANCER_B_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_fastenhancer_b_mono",
-    factory: crate::backend::fastenhancer::FastEnhancer::factory_b,
-    port_count: 4,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 0,
-    control_defaults: &[],
-    bypass_control: None,
-};
+static FASTENHANCER_B_SPEC: PluginSpec = fastenhancer_spec(
+    "fastenhancer-b",
+    c"clearvoice_fastenhancer_b_mono",
+    crate::backend::fastenhancer::FastEnhancer::factory_b,
+);
 
 static FASTENHANCER_B_DESCRIPTOR: Descriptor = descriptor(
     &FASTENHANCER_B_SPEC,
@@ -199,17 +235,11 @@ static FASTENHANCER_B_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice FastEnhancer-B (constant latency)",
 );
 
-static FASTENHANCER_S_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_fastenhancer_s_mono",
-    factory: crate::backend::fastenhancer::FastEnhancer::factory_s,
-    port_count: 4,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 0,
-    control_defaults: &[],
-    bypass_control: None,
-};
+static FASTENHANCER_S_SPEC: PluginSpec = fastenhancer_spec(
+    "fastenhancer-s",
+    c"clearvoice_fastenhancer_s_mono",
+    crate::backend::fastenhancer::FastEnhancer::factory_s,
+);
 
 static FASTENHANCER_S_DESCRIPTOR: Descriptor = descriptor(
     &FASTENHANCER_S_SPEC,
@@ -217,17 +247,11 @@ static FASTENHANCER_S_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice FastEnhancer-S (constant latency)",
 );
 
-static FASTENHANCER_M_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_fastenhancer_m_mono",
-    factory: crate::backend::fastenhancer::FastEnhancer::factory_m,
-    port_count: 4,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 0,
-    control_defaults: &[],
-    bypass_control: None,
-};
+static FASTENHANCER_M_SPEC: PluginSpec = fastenhancer_spec(
+    "fastenhancer-m",
+    c"clearvoice_fastenhancer_m_mono",
+    crate::backend::fastenhancer::FastEnhancer::factory_m,
+);
 
 static FASTENHANCER_M_DESCRIPTOR: Descriptor = descriptor(
     &FASTENHANCER_M_SPEC,
@@ -235,17 +259,11 @@ static FASTENHANCER_M_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice FastEnhancer-M (constant latency)",
 );
 
-static DFN_INT8_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_dfn3_ll_int8_mono",
-    factory: crate::backend::dfn_ort::DfnStream::int8_factory,
-    port_count: 9,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 5,
-    control_defaults: &DFN_CONTROL_DEFAULTS,
-    bypass_control: Some(0),
-};
+static DFN_INT8_SPEC: PluginSpec = dfn_spec(
+    "dfn3-ll-int8",
+    c"clearvoice_dfn3_ll_int8_mono",
+    crate::backend::dfn_ort::int8_factory,
+);
 
 static DFN_INT8_DESCRIPTOR: Descriptor = descriptor(
     &DFN_INT8_SPEC,
@@ -253,17 +271,11 @@ static DFN_INT8_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice DeepFilterNet3-LL int8 (constant latency)",
 );
 
-static DFN_NPU_SPEC: PluginSpec = PluginSpec {
-    label: c"clearvoice_dfn3_ll_npu_mono",
-    factory: crate::backend::dfn_ort::DfnStream::npu_factory,
-    port_count: 9,
-    port_descriptors: PORT_DESCRIPTORS.as_ptr(),
-    port_names: PORT_NAMES.as_ptr(),
-    port_range_hints: PORT_HINTS.as_ptr(),
-    backend_control_count: 5,
-    control_defaults: &DFN_CONTROL_DEFAULTS,
-    bypass_control: Some(0),
-};
+static DFN_NPU_SPEC: PluginSpec = dfn_spec(
+    "dfn3-ll-npu",
+    c"clearvoice_dfn3_ll_npu_mono",
+    crate::backend::dfn_npu::factory,
+);
 
 static DFN_NPU_DESCRIPTOR: Descriptor = descriptor(
     &DFN_NPU_SPEC,
@@ -271,6 +283,7 @@ static DFN_NPU_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice DeepFilterNet3-LL NPU (constant latency)",
 );
 
+// The index order is ABI: append new descriptors at the end.
 static DESCRIPTORS: [&Descriptor; 6] = [
     &DFN_DESCRIPTOR,
     &FASTENHANCER_B_DESCRIPTOR,
@@ -279,6 +292,24 @@ static DESCRIPTORS: [&Descriptor; 6] = [
     &DFN_INT8_DESCRIPTOR,
     &DFN_NPU_DESCRIPTOR,
 ];
+
+fn specs() -> impl Iterator<Item = &'static PluginSpec> {
+    DESCRIPTORS.iter().map(|descriptor| {
+        // SAFETY: every entry of DESCRIPTORS is built by `descriptor(&SPEC, ..)`, so its
+        // implementation_data points to that static PluginSpec.
+        unsafe { &*descriptor.implementation_data.cast::<PluginSpec>() }
+    })
+}
+
+/// ClearVoice model ids of the exported plugins, in descriptor order.
+pub fn models() -> impl Iterator<Item = &'static str> {
+    specs().map(|spec| spec.model)
+}
+
+/// The backend factory of a ClearVoice model id (what the plugin instantiates for it).
+pub fn backend_factory(model: &str) -> Option<BackendFactory> {
+    specs().find(|spec| spec.model == model).map(|spec| (spec.factory)())
+}
 
 /// LADSPA enumeration entry point.
 #[unsafe(no_mangle)]
@@ -459,6 +490,7 @@ mod tests {
     }
 
     static TEST_SPEC: PluginSpec = PluginSpec {
+        model: "test-fake",
         label: c"clearvoice_test_fake",
         factory: test_factory,
         port_count: 4,
@@ -498,6 +530,7 @@ mod tests {
     }
 
     static CONTROL_SPEC: PluginSpec = PluginSpec {
+        model: "test-control",
         label: c"clearvoice_test_control",
         factory: control_factory,
         port_count: 5,
@@ -544,6 +577,18 @@ mod tests {
         assert!(!exported_ptr.is_null());
         let exported = unsafe { &*exported_ptr };
         assert!(ladspa_descriptor(6).is_null());
+        assert_eq!(
+            models().collect::<Vec<_>>(),
+            [
+                "dfn3-ll",
+                "fastenhancer-b",
+                "fastenhancer-s",
+                "fastenhancer-m",
+                "dfn3-ll-int8",
+                "dfn3-ll-npu",
+            ]
+        );
+        assert!(backend_factory("nope").is_none());
         assert!(ladspa_descriptor(c_ulong::MAX).is_null());
         assert_eq!(exported.unique_id, 0x00C1_EA03);
         assert_eq!(exported.port_count, 9);

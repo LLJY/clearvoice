@@ -82,23 +82,25 @@ DEEPFILTER_SO = "libdeep_filter_ladspa.so"
 DEEPFILTER_LABEL_MONO = "deep_filter_mono"
 DEEPFILTER_LABEL_STEREO = "deep_filter_stereo"
 CLEARVOICE_LADSPA_PLUGIN = _lib_path("ladspa/libclearvoice_ladspa.so")
-NOISE_MODELS = {
-    "stock": "Stock DeepFilterNet",
-    "dfn3-ll": "DeepFilterNet3-LL (constant latency)",
-    "dfn3-ll-int8": "DeepFilterNet3-LL int8",
-    "dfn3-ll-npu": "DeepFilterNet3-LL NPU (Ryzen AI)",
-    "fastenhancer-b": "FastEnhancer-B",
-    "fastenhancer-s": "FastEnhancer-S",
-    "fastenhancer-m": "FastEnhancer-M",
-}
+# Noise models in tray order: (config id, display name, ClearVoice LADSPA label or None
+# for the stock plugin, family). Family "dfn" models take the DeepFilterNet controls.
+# Adding a backend is one row here plus its descriptor in plugin/src/ladspa.rs.
+NOISE_MODEL_REGISTRY = (
+    ("stock", "Stock DeepFilterNet", None, "dfn"),
+    ("dfn3-ll", "DeepFilterNet3-LL (constant latency)", "clearvoice_dfn3_ll_mono", "dfn"),
+    ("dfn3-ll-int8", "DeepFilterNet3-LL int8", "clearvoice_dfn3_ll_int8_mono", "dfn"),
+    ("dfn3-ll-npu", "DeepFilterNet3-LL NPU (Ryzen AI)", "clearvoice_dfn3_ll_npu_mono", "dfn"),
+    ("fastenhancer-b", "FastEnhancer-B", "clearvoice_fastenhancer_b_mono", "fastenhancer"),
+    ("fastenhancer-s", "FastEnhancer-S", "clearvoice_fastenhancer_s_mono", "fastenhancer"),
+    ("fastenhancer-m", "FastEnhancer-M", "clearvoice_fastenhancer_m_mono", "fastenhancer"),
+)
+NOISE_MODELS = {model: name for model, name, _, _ in NOISE_MODEL_REGISTRY}
 CLEARVOICE_LADSPA_LABELS = {
-    "dfn3-ll": "clearvoice_dfn3_ll_mono",
-    "dfn3-ll-int8": "clearvoice_dfn3_ll_int8_mono",
-    "dfn3-ll-npu": "clearvoice_dfn3_ll_npu_mono",
-    "fastenhancer-b": "clearvoice_fastenhancer_b_mono",
-    "fastenhancer-s": "clearvoice_fastenhancer_s_mono",
-    "fastenhancer-m": "clearvoice_fastenhancer_m_mono",
+    model: label for model, _, label, _ in NOISE_MODEL_REGISTRY if label is not None
 }
+DFN_CONTROL_MODELS = frozenset(
+    model for model, _, _, family in NOISE_MODEL_REGISTRY if family == "dfn"
+)
 
 LADSPA_SEARCH_PATHS = [
     "/usr/lib/ladspa",
@@ -1380,7 +1382,7 @@ def _pw_conf_filter_chain(
         model = "stock"
     latency_ms = _clamp_latency_ms(latency_ms)
     label = CLEARVOICE_LADSPA_LABELS.get(model, DEEPFILTER_LABEL_MONO)
-    if model in ("stock", "dfn3-ll", "dfn3-ll-int8", "dfn3-ll-npu"):
+    if model in DFN_CONTROL_MODELS:
         extra_latency_control = (
             f'                            "Latency (ms)" = {latency_ms}\n'
             if model != "stock"

@@ -1,9 +1,6 @@
 use std::time::Instant;
 
-use clearvoice_ladspa::Backend;
-use clearvoice_ladspa::backend::dfn::DfnBackend;
-use clearvoice_ladspa::backend::dfn_ort::DfnStream;
-use clearvoice_ladspa::backend::fastenhancer::FastEnhancer;
+use clearvoice_ladspa::ladspa;
 
 const SAMPLE_RATE: usize = 48_000;
 const DURATION_SECONDS: usize = 60;
@@ -16,8 +13,12 @@ fn main() {
     }
 }
 
-const USAGE: &str = "usage: cv-bench dfn3-ll | dfn3-ll-int8 | dfn3-ll-npu | fastenhancer-b | fastenhancer-s \
-                     | fastenhancer-m [--cadence]";
+fn usage() -> String {
+    format!(
+        "usage: cv-bench {} [--cadence]",
+        ladspa::models().collect::<Vec<_>>().join(" | ")
+    )
+}
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -27,22 +28,15 @@ fn run() -> Result<(), String> {
     let cadence = match args.next().as_deref() {
         None => false,
         Some("--cadence") => true,
-        Some(_) => return Err(USAGE.to_owned()),
+        Some(_) => return Err(usage()),
     };
     if args.next().is_some() {
-        return Err(USAGE.to_owned());
+        return Err(usage());
     }
     let backend_name = backend.as_deref().unwrap_or("");
     let construction_start = Instant::now();
-    let mut backend: Box<dyn Backend> = match backend_name {
-        "dfn3-ll" => Box::new(DfnBackend::new()?),
-        "dfn3-ll-int8" => Box::new(DfnStream::int8()?),
-        "dfn3-ll-npu" => Box::new(DfnStream::npu()?),
-        "fastenhancer-b" => Box::new(FastEnhancer::new_b()?),
-        "fastenhancer-s" => Box::new(FastEnhancer::new_s()?),
-        "fastenhancer-m" => Box::new(FastEnhancer::new_m()?),
-        _ => return Err(USAGE.to_owned()),
-    };
+    let factory = ladspa::backend_factory(backend_name).ok_or_else(usage)?;
+    let mut backend = factory()?;
     let hop = backend.hop();
     let delay = backend.delay();
     let settle_frames = backend.settle_frames();
@@ -215,6 +209,8 @@ fn synthetic_signal(seconds: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clearvoice_ladspa::Backend;
+    use clearvoice_ladspa::backend::fastenhancer::FastEnhancer;
     use clearvoice_ladspa::ladspa::{self, Descriptor, LadspaHandle};
     use std::sync::Mutex;
     use std::time::Duration;

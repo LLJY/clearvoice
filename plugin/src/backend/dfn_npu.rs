@@ -3,17 +3,20 @@
 //! (plugin/npu, installed by build-npu.sh beside a private XRT). Its numerics: int8
 //! GRU matmuls, fp32 gates, bf16 convs and grouped linears.
 //!
-//! The network state advances every hop, so unlike the ORT graphs a skipped decoder's
-//! state is not frozen; with the default thresholds (lsnr is in (-15, 35)) every stage
-//! runs anyway.
+//! State policy ([`DfnNetwork`](super::dfn_stream::DfnNetwork) in `dfn_stream`): the
+//! network state advances every hop and every stage always runs, so unlike the ORT
+//! graphs a decoder the decision skips does not keep its state frozen. The decision is
+//! made from lsnr after the dispatch; with the default thresholds (lsnr is in (-15, 35))
+//! every stage is applied anyway.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
-use crate::backend::dfn_ort::{DfnNetwork, Stages, apply_stages};
+use crate::backend::dfn_stream::{
+    DfnNetwork, DfnStream, NB_DF, NB_ERB, StageDecision, apply_stages,
+};
+use crate::engine::{Backend, BackendFactory};
 
-const NB_ERB: usize = 32;
-const NB_DF: usize = 96;
 const RTLD_NOW: c_int = 2;
 const ERROR_LEN: usize = 512;
 
@@ -37,11 +40,15 @@ type HopFn = unsafe extern "C" fn(
 type ResetFn = unsafe extern "C" fn(*mut c_void);
 type CloseFn = unsafe extern "C" fn(*mut c_void);
 
-/// The user build under ~/.local/lib/clearvoice/npu, else the packaged copy.
+/// The user build under ~/.local/lib/clearvoice/npu, else the packaged copy, with
+/// symlinks resolved. The user directory may be a symlink that an install swaps to a new
+/// versioned directory at any time; resolving once and using the result for both dlopen
+/// and `cv_npu_open` keeps this process on one version.
 fn install_dir() -> Option<PathBuf> {
     let user = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/lib/clearvoice/npu"));
     user.into_iter()
         .chain([PathBuf::from("/usr/lib/clearvoice/npu")])
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
         .find(|dir| dir.join("libcv_npu.so").is_file())
 }
 
@@ -55,7 +62,9 @@ fn error_text(buffer: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned()
 }
 
-pub(crate) struct NpuNetwork {
+/// The whole network on the NPU. Errors: a failed dispatch returns `Err` and invalidates
+/// the hop. `reset` clears the device-side state and cannot fail.
+struct NpuNetwork {
     handle: *mut c_void,
     hop: HopFn,
     reset: ResetFn,
@@ -63,7 +72,7 @@ pub(crate) struct NpuNetwork {
 }
 
 impl NpuNetwork {
-    pub(crate) fn open() -> Result<Self, String> {
+    fn open() -> Result<Self, String> {
         let dir = install_dir()
             .ok_or("the DFN3-LL NPU build is not installed (run ./build-npu.sh)")?;
         let library = c_path(&dir.join("libcv_npu.so"))?;
@@ -113,7 +122,7 @@ impl DfnNetwork for NpuNetwork {
         thresholds: [f32; 3],
         mask: &mut [f32],
         coefs: &mut [f32],
-    ) -> Result<(f32, Stages), String> {
+    ) -> Result<(f32, StageDecision), String> {
         assert!(feat_erb.len() == NB_ERB && feat_spec.len() == 2 * NB_DF);
         assert!(mask.len() == NB_ERB && coefs.len() == NB_DF * 10);
         let mut lsnr = 0.0f32;
@@ -137,9 +146,10 @@ impl DfnNetwork for NpuNetwork {
         Ok((lsnr, apply_stages(lsnr, thresholds[0], thresholds[1], thresholds[2])))
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), String> {
         // SAFETY: handle is live until drop.
-        unsafe { (self.reset)(self.handle) }
+        unsafe { (self.reset)(self.handle) };
+        Ok(())
     }
 }
 
@@ -148,4 +158,13 @@ impl Drop for NpuNetwork {
         // SAFETY: handle came from cv_npu_open and is closed once.
         unsafe { (self.close)(self.handle) }
     }
+}
+
+/// The whole network on an AMD XDNA2 NPU, one dispatch per hop.
+pub fn stream() -> Result<DfnStream, String> {
+    Ok(DfnStream::new(Box::new(NpuNetwork::open()?)))
+}
+
+pub fn factory() -> BackendFactory {
+    Box::new(|| Ok(Box::new(stream()?) as Box<dyn Backend>))
 }
