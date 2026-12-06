@@ -1963,8 +1963,10 @@ def test_noise_model_config_generation_and_stock_remains_unchanged():
         generated = clearvoice._pw_conf_filter_chain(
             "/tmp/deepfilter.so", model="stock", latency_ms=35, **dict(kwargs)
         )
-        # The only intended change since 9a8078d: denormal flushing on data loops.
+        # Intended changes since 9a8078d: denormal flushing on data loops, and
+        # error-level PipeWire logs so a failed start reports why.
         generated = generated.replace("    cpu.zero.denormals = true\n", "", 1)
+        generated = generated.replace("    log.level = 1\n", "    log.level = 0\n", 1)
         assert hashlib.sha256(generated.encode()).hexdigest() == digest
     stock = clearvoice._pw_conf_filter_chain("/tmp/deepfilter.so")
     assert "label  = deep_filter_mono" in stock
@@ -2148,9 +2150,38 @@ def test_filter_chain_process_exit_is_a_start_failure():
     node_exists.assert_not_called()
 
 
-def test_noise_model_menu_saves_preference_and_restarts_running_pipeline():
+def test_filter_chain_start_failure_reports_this_attempts_stderr_only():
+    manager = clearvoice.PipelineManager(_config())
+    child = Mock(pid=52, poll=Mock(return_value=254))
+
+    def spawn(argv, stdout, stderr):
+        stderr.write(b"cannot create label clearvoice_dfn3_ll_npu_mono\n")
+        stderr.flush()
+        return child
+
+    with tempfile.TemporaryDirectory() as directory:
+        runtime = Path(directory)
+        # The previous session's stats must not be mistaken for this failure.
+        (runtime / "filter-chain.log").write_text(
+            "clearvoice-ladspa stats label=clearvoice_dfn3_ll_int8_mono processed=1\n"
+        )
+        with (
+            patch.object(clearvoice, "RUNTIME_DIR", runtime),
+            patch.object(manager, "_spawn_child", side_effect=spawn),
+            patch.object(manager, "_wait_for_filter_chain_node", return_value=False),
+        ):
+            ok, reason = manager._launch_filter_chain("dfn3-ll-npu", "/p.so", "mic", {})
+    assert not ok
+    assert reason == (
+        "Filter-chain failed to start: cannot create label clearvoice_dfn3_ll_npu_mono"
+    )
+    assert manager._fc_log_reader is None
+
+
+def test_noise_model_menu_saves_preference_retries_after_fallback_and_restarts():
     manager = clearvoice.PipelineManager(_config())
     manager._running = True
+    manager._activate_stock_fallback("earlier failure")
     tray = _bare_tray(manager)
     tray.config = manager.config
     tray._async_restart = Mock()
@@ -2161,6 +2192,9 @@ def test_noise_model_menu_saves_preference_and_restarts_running_pipeline():
     assert manager.config["noise_cancellation"]["model"] == "dfn3-ll"
     save.assert_called_once_with(manager.config)
     tray._async_restart.assert_called_once_with(filter_only=True)
+    # The pick is tried again rather than staying on this session's stock fallback.
+    assert not manager.plugin_fallback_active
+    assert manager.take_fallback_notice() is None
 
     manager._plugin_fallback = True
     manager._fc_model = "stock"

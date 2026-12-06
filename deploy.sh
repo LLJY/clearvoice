@@ -53,9 +53,19 @@ fi
 
 if [ -f "$PRIVATE_CLEARVOICE_PLUGIN" ]; then
     echo "  OK: optional ClearVoice constant-latency LADSPA ($PRIVATE_CLEARVOICE_PLUGIN)"
+    # build-plugin.sh records the commit it built; plugin/ changes since then (new models
+    # such as dfn3-ll-npu) are missing from the installed library until it is rebuilt.
+    installed_rev="$(sed -n 's/^git=//p' "$PRIVATE_CLEARVOICE_PLUGIN.revision" 2>/dev/null || true)"
+    if [[ -z "$installed_rev" ]] || ! git -C "$SCRIPT_DIR" diff --quiet "$installed_rev" HEAD -- plugin 2>/dev/null; then
+        echo "  WARNING: the installed ClearVoice LADSPA plugin is older than plugin/; its newer models will fall back to stock"
+        echo "    Rebuild it with: $SCRIPT_DIR/build-plugin.sh"
+    fi
 else
     echo "  WARNING: optional ClearVoice LADSPA plugin missing; stock DeepFilterNet remains the default"
     echo "    Build it with: $SCRIPT_DIR/build-plugin.sh"
+fi
+if [ -e /dev/accel/accel0 ] && [ ! -f "$HOME/.local/lib/clearvoice/npu/libcv_npu.so" ]; then
+    echo "  NOTE: NPU found; build the optional DeepFilterNet3-LL NPU backend with: $SCRIPT_DIR/build-npu.sh"
 fi
 
 # Python + PyGObject

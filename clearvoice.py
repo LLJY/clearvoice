@@ -1481,7 +1481,7 @@ def _pw_conf_filter_chain(
     return (
         "# ClearVoice filter-chain (auto-generated)\n"
         "context.properties = {\n"
-        "    log.level = 0\n"
+        "    log.level = 1\n"
         "    cpu.zero.denormals = true\n"
         '    application.name = "ClearVoice"\n'
         '    application.id = "org.clearvoice.ClearVoice"\n'
@@ -1643,7 +1643,7 @@ def _pw_conf_echo_cancel(
     return (
         "# ClearVoice echo-cancel (auto-generated)\n"
         "context.properties = {\n"
-        "    log.level = 0\n"
+        "    log.level = 1\n"
         "    cpu.zero.denormals = true\n"
         '    application.name = "ClearVoice"\n'
         '    application.id = "org.clearvoice.ClearVoice"\n'
@@ -1847,6 +1847,12 @@ class PipelineManager:
     def take_fallback_notice(self) -> str | None:
         message, self._fallback_notice = self._fallback_notice, None
         return message
+
+    def clear_plugin_fallback(self):
+        """Forget this session's stock fallback, so the next start tries the saved model."""
+        self._plugin_fallback = False
+        self._fallback_notice = None
+        self._fc_crash_times = []
 
     @property
     def any_processing(self) -> bool:
@@ -2542,7 +2548,8 @@ class PipelineManager:
             time.sleep(0.05)
         return False
 
-    def _stop_filter_chain_attempt(self):
+    def _stop_filter_chain_attempt(self) -> str:
+        """Stop the current filter-chain child; returns the stderr it wrote."""
         proc = self._fc_proc
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -2556,7 +2563,20 @@ class PipelineManager:
                     pass
         self._fc_proc = None
         self._fc_model = None
+        stderr = self._attempt_stderr()
         self._close_filter_chain_log()
+        return stderr
+
+    def _attempt_stderr(self, limit: int = 500) -> str:
+        """The tail of what this attempt's child wrote: not the log's older entries."""
+        reader = self._fc_log_reader
+        if reader is None:
+            return "(no stderr captured)"
+        try:
+            data = self._fc_log_pending.encode() + reader.read()
+        except (OSError, ValueError):
+            return "(no stderr captured)"
+        return data[-limit:].decode(errors="replace").strip() or "(no output)"
 
     def _close_filter_chain_log(self):
         reader, self._fc_log_reader = self._fc_log_reader, None
@@ -2616,8 +2636,7 @@ class PipelineManager:
             return False, "Pipeline shutdown requested"
 
         if not self._wait_for_filter_chain_node(self._fc_proc):
-            stderr = self._read_recent_log("filter-chain")
-            self._stop_filter_chain_attempt()
+            stderr = self._stop_filter_chain_attempt()
             return False, f"Filter-chain failed to start: {stderr}"
 
         log.info("Filter-chain ready: %s (%s)", VIRTUAL_MIC_NAME, model)
@@ -3708,6 +3727,9 @@ class ClearVoiceTray:
             return
         self.config["noise_cancellation"]["model"] = model
         save_config(self.config)
+        # An explicit pick is a retry: a model that failed earlier this session gets
+        # another start instead of silently staying on stock.
+        self.pipeline.clear_plugin_fallback()
         if self.pipeline.running:
             self._async_restart(filter_only=True)
 
