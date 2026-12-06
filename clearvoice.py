@@ -3903,9 +3903,20 @@ class ClearVoiceTray:
                 save_config(self.config)
             except Exception:
                 log.exception("Could not save ClearVoice configuration")
-            GLib.idle_add(Gtk.main_quit)
+            GLib.idle_add(self._finish_quit)
 
         threading.Thread(target=_do, daemon=True).start()
+
+    @staticmethod
+    def _finish_quit():
+        # Dialog.run() is a nested main loop, and Gtk.main() cannot return while one is
+        # open: quit would hang behind a dialog left open. Answer them (run() returns
+        # DELETE_EVENT, i.e. cancel), then leave the main loop.
+        for window in Gtk.Window.list_toplevels():
+            if isinstance(window, Gtk.Dialog):
+                window.response(Gtk.ResponseType.DELETE_EVENT)
+        Gtk.main_quit()
+        return GLib.SOURCE_REMOVE
 
     def _on_popup(self, icon, button, timestamp):
         self.menu.popup(
@@ -4134,6 +4145,8 @@ class ClearVoiceTray:
 
     @staticmethod
     def _show_error(msg: str):
+        # Non-blocking: run() here would hold a nested main loop until the user answers,
+        # stalling everything queued behind it (including quit).
         d = Gtk.MessageDialog(
             transient_for=None,
             flags=0,
@@ -4142,8 +4155,8 @@ class ClearVoiceTray:
             text=f"{APP_NAME} Error",
         )
         d.format_secondary_text(str(msg))
-        d.run()
-        d.destroy()
+        d.connect("response", lambda dialog, _response: dialog.destroy())
+        d.show()
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

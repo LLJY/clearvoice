@@ -899,8 +899,34 @@ def test_quit_cleanup_runs_off_gtk_and_suppresses_late_pipeline_start():
         holder.join(1)
         spawned[0].join(2)
     monitor.stop.assert_called_once()
-    idle_add.assert_called_once_with(main_quit)
+    idle_add.assert_called_once_with(tray._finish_quit)
     main_quit.assert_not_called()
+
+
+def test_quit_answers_open_dialogs_so_the_main_loop_can_exit():
+    dialog = Mock(spec=clearvoice.Gtk.Dialog)
+    window = Mock(spec=clearvoice.Gtk.Window)
+    with (
+        patch.object(clearvoice.Gtk.Window, "list_toplevels", return_value=[dialog, window]),
+        patch.object(clearvoice.Gtk, "main_quit") as main_quit,
+    ):
+        assert clearvoice.ClearVoiceTray._finish_quit() == clearvoice.GLib.SOURCE_REMOVE
+    # A dialog's run() loop ends on a response; otherwise Gtk.main() never returns.
+    # (A plain window has no response(); calling it would raise.)
+    dialog.response.assert_called_once_with(clearvoice.Gtk.ResponseType.DELETE_EVENT)
+    main_quit.assert_called_once_with()
+
+
+def test_error_dialog_does_not_block_the_main_loop():
+    with patch.object(clearvoice.Gtk, "MessageDialog") as message_dialog:
+        clearvoice.ClearVoiceTray._show_error("boom")
+    dialog = message_dialog.return_value
+    dialog.run.assert_not_called()
+    dialog.show.assert_called_once_with()
+    signal, handler = dialog.connect.call_args.args
+    assert signal == "response"
+    handler(dialog, clearvoice.Gtk.ResponseType.OK)
+    dialog.destroy.assert_called_once_with()
 
 
 def test_opposing_mic_demand_updates_coalesce_without_blocking_on_link():
