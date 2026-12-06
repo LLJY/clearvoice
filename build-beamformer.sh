@@ -70,8 +70,11 @@ if "ClearVoice private build" not in text:
     path.write_text(text)
 PY
 
+# Only the AEC plugin is built: auto features stay off so configuring needs no tools or
+# libraries for the rest of PipeWire (bluez5 alone needs gdbus-codegen from glib2-devel).
 meson_args=(
     --buildtype=release
+    --auto-features=disabled
     -Ddocs=disabled
     -Dman=disabled
     -Dtests=disabled
