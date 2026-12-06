@@ -45,7 +45,7 @@ except (ValueError, ImportError):
 
 APP_ID = "clearvoice"
 APP_NAME = "ClearVoice"
-VERSION = "0.1.0"
+VERSION = "1.0.0"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_ID
 CONFIG_FILE = CONFIG_DIR / "config.json"
