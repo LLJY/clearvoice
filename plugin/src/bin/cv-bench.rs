@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use clearvoice_ladspa::Backend;
 use clearvoice_ladspa::backend::dfn::DfnBackend;
-use clearvoice_ladspa::backend::dfn_ort::DfnOrt;
+use clearvoice_ladspa::backend::dfn_ort::DfnStream;
 use clearvoice_ladspa::backend::fastenhancer::FastEnhancer;
 
 const SAMPLE_RATE: usize = 48_000;
@@ -28,7 +28,8 @@ fn run() -> Result<(), String> {
     let construction_start = Instant::now();
     let mut backend: Box<dyn Backend> = match backend_name {
         "dfn3-ll" => Box::new(DfnBackend::new()?),
-        "dfn3-ll-int8" => Box::new(DfnOrt::new()?),
+        "dfn3-ll-int8" => Box::new(DfnStream::int8()?),
+        "dfn3-ll-npu" => Box::new(DfnStream::npu()?),
         "fastenhancer-b" => Box::new(FastEnhancer::new_b()?),
         "fastenhancer-s" => Box::new(FastEnhancer::new_s()?),
         "fastenhancer-m" => Box::new(FastEnhancer::new_m()?),

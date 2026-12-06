@@ -4,7 +4,7 @@ use df::{Complex32, DFState, post_filter};
 use ort::session::{Session, SessionInputValue, SessionOutputs};
 use ort::value::{Outlet, Tensor, TensorElementType};
 
-use crate::backend::{build_ort_session, dfn};
+use crate::backend::{build_ort_session, dfn, dfn_npu};
 use crate::engine::{Backend, BackendFactory};
 
 pub const HOP: usize = 480;
@@ -301,10 +301,93 @@ impl GraphSession {
     }
 }
 
-pub struct DfnOrt {
+/// One hop of the network: (feat_erb, feat_spec) -> lsnr, the stages it ran, and the
+/// mask (when gains run) and DF coefficients (when DF runs) written in place.
+pub(crate) trait DfnNetwork {
+    fn infer(
+        &mut self,
+        feat_erb: &[f32],
+        feat_spec: &[f32],
+        thresholds: [f32; 3],
+        mask: &mut [f32],
+        coefs: &mut [f32],
+    ) -> Result<(f32, Stages), String>;
+    fn reset(&mut self);
+}
+
+/// (apply_gains, apply_gain_zeros, apply_df)
+pub(crate) type Stages = (bool, bool, bool);
+
+/// The int8 graphs on ONNX Runtime; a skipped decoder keeps its state frozen.
+struct OrtNetwork {
     encoder: GraphSession,
     erb_decoder: GraphSession,
     df_decoder: GraphSession,
+}
+
+impl DfnNetwork for OrtNetwork {
+    fn infer(
+        &mut self,
+        feat_erb: &[f32],
+        feat_spec: &[f32],
+        thresholds: [f32; 3],
+        mask: &mut [f32],
+        coefs: &mut [f32],
+    ) -> Result<(f32, Stages), String> {
+        self.encoder.copy_input("feat_erb", feat_erb)?;
+        self.encoder.copy_input("feat_spec", feat_spec)?;
+        let encoder_name = self.encoder.kind.name();
+        let enc_outputs = self.encoder.run()?;
+        let lsnr_values = output_data(&enc_outputs, encoder_name, "lsnr", &[1, 1, 1])?;
+        let Some(&lsnr) = lsnr_values.first() else {
+            return Err("DeepFilterNet encoder returned an empty lsnr".to_owned());
+        };
+        let stages = apply_stages(lsnr, thresholds[0], thresholds[1], thresholds[2]);
+        let (apply_gains, _, apply_df) = stages;
+
+        if apply_gains {
+            for (name, shape) in [
+                ("emb", &[1, 1, 512][..]),
+                ("e3", &[1, 64, 1, 8][..]),
+                ("e2", &[1, 64, 1, 8][..]),
+                ("e1", &[1, 64, 1, 16][..]),
+                ("e0", &[1, 64, 1, NB_ERB][..]),
+            ] {
+                self.erb_decoder
+                    .copy_output_to_input(name, &enc_outputs, name, shape)?;
+            }
+            let erb_name = self.erb_decoder.kind.name();
+            let erb_outputs = self.erb_decoder.run()?;
+            mask.copy_from_slice(output_data(&erb_outputs, erb_name, "m", &[1, 1, 1, NB_ERB])?);
+        }
+        if apply_df {
+            for (name, shape) in [("emb", &[1, 1, 512][..]), ("c0", &[1, 64, 1, NB_DF][..])] {
+                self.df_decoder
+                    .copy_output_to_input(name, &enc_outputs, name, shape)?;
+            }
+            let df_name = self.df_decoder.kind.name();
+            let df_outputs = self.df_decoder.run()?;
+            coefs.copy_from_slice(output_data(
+                &df_outputs,
+                df_name,
+                "coefs",
+                &[1, 1, NB_DF, DF_ORDER * 2],
+            )?);
+        }
+        Ok((lsnr, stages))
+    }
+
+    fn reset(&mut self) {
+        self.encoder.reset();
+        self.erb_decoder.reset();
+        self.df_decoder.reset();
+    }
+}
+
+/// DeepFilterNet3-LL streaming: libDF analysis, features, mask, deep filter and
+/// synthesis on the CPU around a per-hop network.
+pub struct DfnStream {
+    net: Box<dyn DfnNetwork>,
     df_state: DFState,
     pristine_df_state: DFState,
     spec: Vec<Complex32>,
@@ -326,8 +409,9 @@ pub struct DfnOrt {
     controls: [f32; 5],
 }
 
-impl DfnOrt {
-    pub fn new() -> Result<Self, String> {
+impl DfnStream {
+    /// The int8 graphs on ONNX Runtime (CPU).
+    pub fn int8() -> Result<Self, String> {
         Self::from_graph_bytes(
             include_bytes!("../../models/dfn3_ll_int8_enc.onnx"),
             include_bytes!("../../models/dfn3_ll_int8_erb_dec.onnx"),
@@ -336,15 +420,26 @@ impl DfnOrt {
         )
     }
 
+    /// The whole network on an AMD XDNA2 NPU, one dispatch per hop.
+    pub fn npu() -> Result<Self, String> {
+        Ok(Self::with_network(Box::new(dfn_npu::NpuNetwork::open()?)))
+    }
+
     pub(crate) fn from_graph_bytes(
         encoder: &[u8],
         erb_decoder: &[u8],
         df_decoder: &[u8],
         model: &str,
     ) -> Result<Self, String> {
-        let encoder = GraphSession::new(GraphKind::Encoder, model, encoder)?;
-        let erb_decoder = GraphSession::new(GraphKind::ErbDecoder, model, erb_decoder)?;
-        let df_decoder = GraphSession::new(GraphKind::DfDecoder, model, df_decoder)?;
+        let net = OrtNetwork {
+            encoder: GraphSession::new(GraphKind::Encoder, model, encoder)?,
+            erb_decoder: GraphSession::new(GraphKind::ErbDecoder, model, erb_decoder)?,
+            df_decoder: GraphSession::new(GraphKind::DfDecoder, model, df_decoder)?,
+        };
+        Ok(Self::with_network(Box::new(net)))
+    }
+
+    fn with_network(net: Box<dyn DfnNetwork>) -> Self {
         let mut df_state = DFState::new(SAMPLE_RATE, FFT_SIZE, HOP, NB_ERB, MIN_NB_ERB_FREQS);
         df_state.init_norm_states(NB_DF);
         let pristine_df_state = df_state.clone();
@@ -354,10 +449,8 @@ impl DfnOrt {
                 .collect::<VecDeque<_>>()
         };
 
-        Ok(Self {
-            encoder,
-            erb_decoder,
-            df_decoder,
+        Self {
+            net,
             df_state,
             pristine_df_state,
             spec: vec![Complex32::default(); N_FREQS],
@@ -377,11 +470,15 @@ impl DfnOrt {
             post_filter: false,
             post_filter_beta: dfn::CONTROL_DEFAULTS[4],
             controls: dfn::CONTROL_DEFAULTS,
-        })
+        }
     }
 
-    pub fn factory() -> BackendFactory {
-        Box::new(|| Ok(Box::new(Self::new()?) as Box<dyn Backend>))
+    pub fn int8_factory() -> BackendFactory {
+        Box::new(|| Ok(Box::new(Self::int8()?) as Box<dyn Backend>))
+    }
+
+    pub fn npu_factory() -> BackendFactory {
+        Box::new(|| Ok(Box::new(Self::npu()?) as Box<dyn Backend>))
     }
 
     fn apply_control(&mut self, index: usize, value: f32) {
@@ -465,38 +562,15 @@ impl DfnOrt {
             self.feat_spec[index] = value.re;
             self.feat_spec[NB_DF + index] = value.im;
         }
-        self.encoder.copy_input("feat_erb", &self.feat_erb)?;
-        self.encoder.copy_input("feat_spec", &self.feat_spec)?;
-
-        let (min_db_thresh, max_db_erb_thresh, max_db_df_thresh) = (
-            self.min_db_thresh,
-            self.max_db_erb_thresh,
-            self.max_db_df_thresh,
-        );
-        let encoder_name = self.encoder.kind.name();
-        let enc_outputs = self.encoder.run()?;
-        let lsnr_values = output_data(&enc_outputs, encoder_name, "lsnr", &[1, 1, 1])?;
-        let Some(&lsnr) = lsnr_values.first() else {
-            return Err("DeepFilterNet encoder returned an empty lsnr".to_owned());
-        };
-        let (apply_gains, apply_gain_zeros, apply_df) =
-            apply_stages(lsnr, min_db_thresh, max_db_erb_thresh, max_db_df_thresh);
-
+        let thresholds = [self.min_db_thresh, self.max_db_erb_thresh, self.max_db_df_thresh];
+        let (lsnr, (apply_gains, apply_gain_zeros, apply_df)) = self.net.infer(
+            &self.feat_erb,
+            &self.feat_spec,
+            thresholds,
+            &mut self.mask,
+            &mut self.coefs,
+        )?;
         if apply_gains {
-            for (name, shape) in [
-                ("emb", &[1, 1, 512][..]),
-                ("e3", &[1, 64, 1, 8][..]),
-                ("e2", &[1, 64, 1, 8][..]),
-                ("e1", &[1, 64, 1, 16][..]),
-                ("e0", &[1, 64, 1, NB_ERB][..]),
-            ] {
-                self.erb_decoder
-                    .copy_output_to_input(name, &enc_outputs, name, shape)?;
-            }
-            let erb_name = self.erb_decoder.kind.name();
-            let erb_outputs = self.erb_decoder.run()?;
-            let gains = output_data(&erb_outputs, erb_name, "m", &[1, 1, 1, NB_ERB])?;
-            self.mask.copy_from_slice(gains);
             self.skip_counter = 0;
         } else if apply_gain_zeros {
             self.mask.fill(0.0);
@@ -504,19 +578,7 @@ impl DfnOrt {
         } else {
             self.skip_counter += 1;
         }
-
-        let mut coefs_available = false;
-        if apply_df {
-            for (name, shape) in [("emb", &[1, 1, 512][..]), ("c0", &[1, 64, 1, NB_DF][..])] {
-                self.df_decoder
-                    .copy_output_to_input(name, &enc_outputs, name, shape)?;
-            }
-            let df_name = self.df_decoder.kind.name();
-            let df_outputs = self.df_decoder.run()?;
-            let values = output_data(&df_outputs, df_name, "coefs", &[1, 1, NB_DF, DF_ORDER * 2])?;
-            self.coefs.copy_from_slice(values);
-            coefs_available = true;
-        }
+        let coefs_available = apply_df;
 
         if apply_gains || apply_gain_zeros {
             let Some(spectrum) = self.rolling_spec_buf_y.get_mut(DF_ORDER - 1) else {
@@ -550,9 +612,7 @@ impl DfnOrt {
     }
 
     fn reset_history(&mut self) {
-        self.encoder.reset();
-        self.erb_decoder.reset();
-        self.df_decoder.reset();
+        self.net.reset();
         self.df_state = self.pristine_df_state.clone();
         self.spec.fill(Complex32::default());
         for spectrum in self
@@ -571,7 +631,7 @@ impl DfnOrt {
     }
 }
 
-fn apply_stages(
+pub(crate) fn apply_stages(
     lsnr: f32,
     min_db_thresh: f32,
     max_db_erb_thresh: f32,
@@ -588,7 +648,7 @@ fn apply_stages(
     }
 }
 
-impl Backend for DfnOrt {
+impl Backend for DfnStream {
     fn hop(&self) -> usize {
         HOP
     }
@@ -744,7 +804,7 @@ mod tests {
 
     const PARITY_SECONDS: usize = 20;
 
-    fn fp32_backend() -> DfnOrt {
+    fn fp32_backend() -> DfnStream {
         let models = [
             "dfn3_ll_fp32_enc.onnx",
             "dfn3_ll_fp32_erb_dec.onnx",
@@ -761,7 +821,7 @@ mod tests {
                 )
             })
         });
-        DfnOrt::from_graph_bytes(&models[0], &models[1], &models[2], MODEL_FP32)
+        DfnStream::from_graph_bytes(&models[0], &models[1], &models[2], MODEL_FP32)
             .expect("fp32 ORT DeepFilterNet graphs")
     }
 
@@ -817,7 +877,7 @@ mod tests {
         signal
     }
 
-    fn process_frames(backend: &mut DfnOrt, input: &[f32]) -> Vec<f32> {
+    fn process_frames(backend: &mut DfnStream, input: &[f32]) -> Vec<f32> {
         assert!(input.len().is_multiple_of(HOP));
         let mut output = vec![0.0; input.len()];
         let (sources, input_remainder) = input.as_chunks::<HOP>();
@@ -1049,28 +1109,53 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let signal = speech_like_signal();
-        let mut int8 = DfnOrt::new().expect("int8 ORT DeepFilterNet3-LL");
+        let mut int8 = DfnStream::int8().expect("int8 ORT DeepFilterNet3-LL");
         let mut fp32 = fp32_backend();
         let int8_output = process_frames(&mut int8, &signal);
         let fp32_output = process_frames(&mut fp32, &signal);
         assert!(int8_output.iter().all(|sample| sample.is_finite()));
         assert!(fp32_output.iter().all(|sample| sample.is_finite()));
-        let reference_power = fp32_output
+        let snr_db = snr_db(&int8_output, &fp32_output);
+        eprintln!("int8 vs fp32 ORT output SNR={snr_db:.2} dB");
+        assert!(snr_db >= 35.0, "int8 output SNR {snr_db:.2} dB < 35 dB");
+    }
+
+    fn snr_db(actual: &[f32], reference: &[f32]) -> f64 {
+        let reference_power = reference
             .iter()
             .map(|sample| (*sample as f64).powi(2))
             .sum::<f64>();
-        let error_power = int8_output
+        let error_power = actual
             .iter()
-            .zip(&fp32_output)
+            .zip(reference)
             .map(|(actual, reference)| ((*actual - *reference) as f64).powi(2))
             .sum::<f64>();
-        assert!(
-            reference_power > 0.0,
-            "fp32 ORT reference output has zero power"
-        );
-        let snr_db = 10.0 * (reference_power / error_power.max(f64::MIN_POSITIVE)).log10();
-        eprintln!("int8 vs fp32 ORT output SNR={snr_db:.2} dB");
-        assert!(snr_db >= 35.0, "int8 output SNR {snr_db:.2} dB < 35 dB");
+        assert!(reference_power > 0.0, "reference output has zero power");
+        10.0 * (reference_power / error_power.max(f64::MIN_POSITIVE)).log10()
+    }
+
+    #[test]
+    #[ignore = "needs an XDNA2 NPU and ./build-npu.sh"]
+    fn npu_vs_fp32_ort_end_to_end_snr_and_reset_matches_fresh() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let signal = speech_like_signal();
+        let mut npu = DfnStream::npu().expect("NPU DeepFilterNet3-LL");
+        let npu_output = process_frames(&mut npu, &signal);
+        let fp32_output = process_frames(&mut fp32_backend(), &signal);
+        assert!(npu_output.iter().all(|sample| sample.is_finite()));
+        let snr_db = snr_db(&npu_output, &fp32_output);
+        eprintln!("NPU vs fp32 ORT output SNR={snr_db:.2} dB");
+        assert!(snr_db >= 35.0, "NPU output SNR {snr_db:.2} dB < 35 dB");
+
+        // The device state lives in NPU memory: reset must clear it like a fresh open.
+        npu.reset();
+        let after_reset = process_frames(&mut npu, &signal[..20 * HOP]);
+        drop(npu);
+        let mut fresh = DfnStream::npu().expect("fresh NPU DeepFilterNet3-LL");
+        let oracle = process_frames(&mut fresh, &signal[..20 * HOP]);
+        assert_eq!(after_reset, oracle, "reset must match a fresh backend bit-for-bit");
     }
 
     #[test]
@@ -1078,7 +1163,7 @@ mod tests {
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut backend = DfnOrt::new().expect("int8 ORT DeepFilterNet3-LL");
+        let mut backend = DfnStream::int8().expect("int8 ORT DeepFilterNet3-LL");
         backend.set_control(0, 1.0);
         let input = broadband(40);
         let output = process_frames(&mut backend, &input);
@@ -1102,8 +1187,8 @@ mod tests {
         assert_eq!(best.1, DELAY, "best normalized correlation {}", best.0);
         assert!(best.0 > 0.8, "delay correlation too weak: {}", best.0);
 
-        let mut backend = DfnOrt::new().expect("int8 ORT reset backend");
-        let mut fresh = DfnOrt::new().expect("int8 ORT fresh backend");
+        let mut backend = DfnStream::int8().expect("int8 ORT reset backend");
+        let mut fresh = DfnStream::int8().expect("int8 ORT fresh backend");
         for candidate in [&mut backend, &mut fresh] {
             candidate.set_control(0, 1.0);
             candidate.set_control(4, 0.02);
