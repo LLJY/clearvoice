@@ -86,6 +86,7 @@ NOISE_MODELS = {
     "stock": "Stock DeepFilterNet",
     "dfn3-ll": "DeepFilterNet3-LL (constant latency)",
     "dfn3-ll-int8": "DeepFilterNet3-LL int8",
+    "dfn3-ll-npu": "DeepFilterNet3-LL NPU (Ryzen AI)",
     "fastenhancer-b": "FastEnhancer-B",
     "fastenhancer-s": "FastEnhancer-S",
     "fastenhancer-m": "FastEnhancer-M",
@@ -93,6 +94,7 @@ NOISE_MODELS = {
 CLEARVOICE_LADSPA_LABELS = {
     "dfn3-ll": "clearvoice_dfn3_ll_mono",
     "dfn3-ll-int8": "clearvoice_dfn3_ll_int8_mono",
+    "dfn3-ll-npu": "clearvoice_dfn3_ll_npu_mono",
     "fastenhancer-b": "clearvoice_fastenhancer_b_mono",
     "fastenhancer-s": "clearvoice_fastenhancer_s_mono",
     "fastenhancer-m": "clearvoice_fastenhancer_m_mono",
@@ -1378,7 +1380,7 @@ def _pw_conf_filter_chain(
         model = "stock"
     latency_ms = _clamp_latency_ms(latency_ms)
     label = CLEARVOICE_LADSPA_LABELS.get(model, DEEPFILTER_LABEL_MONO)
-    if model in ("stock", "dfn3-ll", "dfn3-ll-int8"):
+    if model in ("stock", "dfn3-ll", "dfn3-ll-int8", "dfn3-ll-npu"):
         extra_latency_control = (
             f'                            "Latency (ms)" = {latency_ms}\n'
             if model != "stock"

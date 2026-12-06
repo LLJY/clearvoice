@@ -2005,6 +2005,13 @@ def test_noise_model_config_generation_and_stock_remains_unchanged():
         list(clearvoice.NOISE_MODELS).index("dfn3-ll") + 1
     ] == "dfn3-ll-int8"
 
+    dfn3_npu = clearvoice._pw_conf_filter_chain(
+        "/tmp/clearvoice.so", model="dfn3-ll-npu", latency_ms=47, attenuation_db=80
+    )
+    assert "label  = clearvoice_dfn3_ll_npu_mono" in dfn3_npu
+    assert '"Attenuation Limit (dB)" = 80' in dfn3_npu
+    assert '"Latency (ms)" = 47' in dfn3_npu
+
     fastenhancer = clearvoice._pw_conf_filter_chain(
         "/tmp/clearvoice.so", model="fastenhancer-b", latency_ms=35
     )
@@ -2085,7 +2092,7 @@ def test_int8_noise_model_is_immediately_after_fp32_in_tray_order():
 
 
 def test_missing_optional_plugin_falls_back_without_persisting_preference():
-    for model in ("dfn3-ll", "dfn3-ll-int8"):
+    for model in ("dfn3-ll", "dfn3-ll-int8", "dfn3-ll-npu"):
         config = _config()
         config["noise_cancellation"]["model"] = model
         manager = clearvoice.PipelineManager(config)
