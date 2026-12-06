@@ -1,0 +1,12 @@
+# Framework's Dolby (DAX3) speaker tuning for the Laptop 13 Pro, ported to PipeWire.
+# chain.conf's header records the source tuning and how each stage was mapped.
+name = "Framework Laptop 13 Pro"
+
+# Realtek ALC285 with the Laptop 13 Pro subsystem (F111:000F, the tuning's own) and
+# the Laptop 13 AMD Ryzen AI 300 board (F111:000B), which shares its chassis and speakers.
+match = ["HDA:10ec0285,f111000f", "HDA:10ec0285,f111000b"]
+
+[[option]]
+id = "virtual-bass"
+label = "Virtual Bass"
+default = false

@@ -103,7 +103,9 @@ echo "Installing $APP_NAME..."
 
 mkdir -p "$INSTALL_DIR"
 cp "$SCRIPT_DIR/clearvoice.py" "$INSTALL_DIR/clearvoice.py"
-cp "$SCRIPT_DIR/speaker-chain.conf" "$SCRIPT_DIR/speaker-fir.wav" "$INSTALL_DIR/"
+# Speaker profiles replace the pre-1.0 speaker-chain.conf/speaker-fir.wav pair.
+rm -rf "$INSTALL_DIR/speakers" "$INSTALL_DIR/speaker-chain.conf" "$INSTALL_DIR/speaker-fir.wav"
+cp -r "$SCRIPT_DIR/speakers" "$INSTALL_DIR/speakers"
 chmod +x "$INSTALL_DIR/clearvoice.py"
 mkdir -p "$WIREPLUMBER_CONFIG_DIR" "$WIREPLUMBER_SCRIPT_DIR"
 cp "$SCRIPT_DIR/clearvoice-wireplumber.conf" \

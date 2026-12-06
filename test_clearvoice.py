@@ -36,7 +36,24 @@ def _bare_tray(manager):
     tray._mi_enable = Mock()
     tray._update_icon = Mock()
     tray._update_status = Mock()
+    tray._sync_speaker_menu = Mock()
     return tray
+
+
+SPEAKERS_DIR = Path(clearvoice.__file__).parent / "speakers"
+
+
+def _framework_profile():
+    profiles = clearvoice.load_speaker_profiles((SPEAKERS_DIR,))
+    return next(profile for profile in profiles if profile.id == "framework-13-pro")
+
+
+def _load_config_file(saved: dict) -> dict:
+    with tempfile.TemporaryDirectory() as directory:
+        config_path = Path(directory) / "config.json"
+        config_path.write_text(json.dumps(saved))
+        with patch.object(clearvoice, "CONFIG_FILE", config_path):
+            return clearvoice.load_config()
 
 
 def _node(name, node_id=1, client_id=7):
@@ -202,37 +219,27 @@ def test_clamp_percent():
     assert clearvoice._clamp_percent("bad", 70) == 70
 
 
-def test_mic_geometry_serializes_two_points_canonically():
-    assert clearvoice.serialize_mic_geometry("-0.03, 0, 0, 0.03, 0, 0") == (
-        "[[-0.03,0.0,0.0],[0.03,0.0,0.0]]"
-    )
-    assert "laptop-triple-linear" not in clearvoice.MIC_PRESETS
-    for preset in clearvoice.MIC_PRESETS.values():
-        clearvoice.serialize_mic_geometry(preset["geometry"])
-    assert clearvoice.DEFAULT_CONFIG["beamforming"]["preset"] == "laptop-dual-50mm"
-
-
-def test_mic_geometry_rejects_invalid_or_coincident_points():
-    for geometry in (
-        "0,0,0,0,0,nan",
-        "0,0,0,0,0,inf",
-        "0,0,0,0,0",
-        "0,0,0,0,0,0",
-        "0,0,0,0.02,0,0,0.04,0,0",
+def test_mic_spacing_is_clamped_and_pre_1_0_settings_carry_over():
+    assert _config()["beamforming"] == {"enabled": False, "mic_spacing_mm": 50}
+    for saved, spacing in (
+        ({"preset": "laptop-dual-75mm", "custom_geometry": None}, 75),
+        ({"preset": "webcam-stereo"}, 100),
+        ({"preset": "custom", "custom_geometry": "-0.034,0,0,0.034,0,0"}, 68),
+        ({"preset": "custom", "custom_geometry": "garbage"}, 50),
+        ({"mic_spacing_mm": 2000}, 500),
+        ({"mic_spacing_mm": "nan"}, 50),
     ):
-        try:
-            clearvoice.serialize_mic_geometry(geometry)
-        except ValueError:
-            continue
-        raise AssertionError(f"invalid geometry accepted: {geometry}")
+        loaded = _load_config_file({"beamforming": saved})["beamforming"]
+        assert loaded == {"enabled": False, "mic_spacing_mm": spacing}, saved
+    speakers = _load_config_file(
+        {"speaker_enhancement": {"enabled": True, "virtual_bass": True}}
+    )["speaker_enhancement"]
+    assert speakers == {"enabled": True, "options": {"framework-13-pro": {"virtual-bass": True}}}
 
 
 def test_echo_cancel_config_uses_modern_aec_and_beamformer_args():
     aec_conf = clearvoice._pw_conf_echo_cancel(monitor_mode=True)
-    geometry = "-0.03,0,0,0.03,0,0"
-    bf_conf = clearvoice._pw_conf_echo_cancel(
-        beamforming=True, mic_geometry=geometry
-    )
+    bf_conf = clearvoice._pw_conf_echo_cancel(beamforming=True, mic_spacing_mm=60)
 
     for arg in (
         "webrtc.noise_suppression=false",
@@ -245,7 +252,7 @@ def test_echo_cancel_config_uses_modern_aec_and_beamformer_args():
         assert arg in bf_conf
     assert "beamforming=0" not in aec_conf
     assert "webrtc.beamforming=true" in bf_conf
-    assert f"webrtc.mic-geometry={clearvoice.serialize_mic_geometry(geometry)}" in bf_conf
+    assert "webrtc.mic-geometry=[[-0.03,0.0,0.0],[0.03,0.0,0.0]]" in bf_conf
     assert "webrtc.target-direction=[1.5707963,0,1]" in bf_conf
     for prop in (
         "audio.rate = 48000",
@@ -1360,6 +1367,7 @@ def test_output_route_uses_headphone_or_speaker_gain():
 
     speaker = clearvoice.PipelineManager(_config())
     speaker._physical_sink = physical_sink
+    speaker._speaker_profile = _framework_profile()
     fake_proc = Mock()
 
     def select_speaker(sink, _gain):
@@ -1565,6 +1573,7 @@ def test_aec_reference_uses_physical_sink_when_speaker_chain_falls_back():
     manager = clearvoice.PipelineManager(_config())
     manager._base_mic_node = "mic"
     manager._physical_sink = "alsa_output.physical"
+    manager._speaker_profile = _framework_profile()
     with tempfile.TemporaryDirectory() as runtime:
         Path(runtime, "speaker-chain.log").write_text("prior crash output\n")
         with (
@@ -1601,8 +1610,10 @@ def test_aec_reference_uses_physical_sink_when_speaker_chain_falls_back():
 
 
 def test_virtual_bass_branch_follows_the_setting():
-    off = clearvoice._speaker_chain_conf("alsa_output.physical", virtual_bass=False)
-    on = clearvoice._speaker_chain_conf("alsa_output.physical", virtual_bass=True)
+    profile = _framework_profile()
+    assert [option.id for option in profile.options] == ["virtual-bass"]
+    off = clearvoice._speaker_chain_conf(profile, "alsa_output.physical", {})
+    on = clearvoice._speaker_chain_conf(profile, "alsa_output.physical", {"virtual-bass": True})
     assert "Saturator" not in off and "vb_" not in off
     assert "Saturator" in on
     assert '{ output = "vb_post:Out 1"  input = "mix_l:In 3" }' in on
@@ -1611,10 +1622,102 @@ def test_virtual_bass_branch_follows_the_setting():
         assert 'inputs  = [ "in_l:In" "in_r:In" ]' in conf
 
 
+def _write_profile(root: Path, profile_id: str, manifest: str, chain: str):
+    directory = root / profile_id
+    directory.mkdir(parents=True)
+    (directory / "profile.toml").write_text(manifest)
+    (directory / "chain.conf").write_text(chain)
+
+
+def test_speaker_profiles_declare_checkbox_options_and_invalid_ones_are_skipped():
+    chain = (
+        "nodes = [\n"
+        "    { name = eq }\n"
+        "    # option loudness: begin\n"
+        '    { name = loudness config = { filename = "loud.wav" } }\n'
+        "    # option loudness: end\n"
+        "]\n"
+        'target.object = "placeholder"\n'
+    )
+    manifest = (
+        'name = "{}"\nmatch = ["HDA:10ec0257,17aa"]\n'
+        '[[option]]\nid = "loudness"\nlabel = "Loudness"\ndefault = true\n'
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        user, shipped = Path(directory, "user"), Path(directory, "shipped")
+        _write_profile(shipped, "laptop", manifest.format("Shipped"), chain)
+        _write_profile(user, "laptop", manifest.format("Mine"), chain)  # replaces the shipped one
+        _write_profile(shipped, "undeclared", 'name = "X"\nmatch = ["HDA:x"]\n', chain)
+        _write_profile(
+            shipped, "unclosed", manifest.format("Y"), chain.replace("    # option loudness: end\n", "")
+        )
+        _write_profile(shipped, "no-match", manifest.format("Z").replace("match", "matches"), chain)
+        with patch.object(clearvoice.log, "warning") as warning:
+            profiles = clearvoice.load_speaker_profiles((user, shipped))
+        assert [(profile.id, profile.name) for profile in profiles] == [("laptop", "Mine")]
+        assert warning.call_count == 3
+        (profile,) = profiles
+        assert profile.options == (clearvoice.SpeakerOption("loudness", "Loudness", True),)
+        on = clearvoice._speaker_chain_conf(profile, "alsa_output.sink", {})
+        off = clearvoice._speaker_chain_conf(profile, "alsa_output.sink", {"loudness": False})
+    assert f'filename = "{user / "laptop" / "loud.wav"}"' in on
+    assert "loudness" not in off and "{ name = eq }" in off
+    for conf in (on, off):
+        assert 'target.object = "alsa_output.sink"' in conf
+
+
+def test_speaker_chain_needs_a_profile_tuned_for_the_speakers():
+    manager = clearvoice.PipelineManager(_config())
+    manager._speaker_profiles = [_framework_profile()]
+    manager._physical_sink = "alsa_output.physical"
+    for components, profile_id in (
+        ("HDA:10ec0285,f111000b,00100002", "framework-13-pro"),  # Laptop 13 AMD Ryzen AI 300
+        ("HDA:10ec0285,f111000f,00100002", "framework-13-pro"),  # Laptop 13 Pro
+        ("HDA:10ec0257,17aa22e8,00100302", None),
+        ("", None),  # HDMI, USB and other non-HDA outputs
+    ):
+        with patch.object(clearvoice, "pw_sink_alsa_components", return_value=components):
+            manager._speaker_profile = manager._match_speaker_profile()
+        assert (manager.speaker_profile and manager.speaker_profile.id) == profile_id
+        assert manager.spk_enabled == (profile_id is not None)
+
+
+def test_tray_shows_speaker_options_only_for_a_matched_profile():
+    manager = clearvoice.PipelineManager(_config())
+    tray = _bare_tray(manager)
+    tray.config = manager.config
+    tray.menu = Mock()
+    tray._spk_separator, tray._mi_spk = Mock(), Mock()
+    tray.menu.get_children.return_value = [Mock(), tray._spk_separator, tray._mi_spk, Mock()]
+    tray._spk_option_items, tray._menu_speaker_profile = [], None
+
+    clearvoice.ClearVoiceTray._sync_speaker_menu(tray)
+    tray._mi_spk.set_visible.assert_called_with(False)
+
+    manager._speaker_profile = _framework_profile()
+    manager.config["speaker_enhancement"]["options"] = {"framework-13-pro": {"virtual-bass": True}}
+    with patch.object(clearvoice.Gtk, "CheckMenuItem") as check_item:
+        clearvoice.ClearVoiceTray._sync_speaker_menu(tray)
+    tray._mi_spk.set_visible.assert_called_with(True)
+    item = check_item.return_value
+    item.set_active.assert_called_once_with(True)
+    tray.menu.insert.assert_called_once_with(item, 3)
+
+    signal, handler, *args = item.connect.call_args.args
+    assert signal == "toggled"
+    item.get_active.return_value = False
+    with patch.object(clearvoice, "save_config"):
+        handler(item, *args)
+    assert manager.config["speaker_enhancement"]["options"] == {
+        "framework-13-pro": {"virtual-bass": False}
+    }
+
+
 def test_speaker_default_failure_falls_back_to_physical_and_stops_child():
     manager = clearvoice.PipelineManager(_config())
     manager._base_mic_node = "mic"
     manager._physical_sink = "alsa_output.physical"
+    manager._speaker_profile = _framework_profile()
     speaker_proc = Mock(pid=77, poll=Mock(return_value=None))
     with tempfile.TemporaryDirectory() as runtime:
         with (
@@ -1652,6 +1755,7 @@ def test_missing_playback_selection_reports_unavailable_aec_reference():
 def test_dead_failed_speaker_child_does_not_trigger_pipeline_health_restart():
     manager = clearvoice.PipelineManager(_config())
     manager._physical_sink = "alsa_output.physical"
+    manager._speaker_profile = _framework_profile()
     failed_speaker = Mock(pid=77, poll=Mock(return_value=1))
     with tempfile.TemporaryDirectory() as runtime:
         with (
@@ -1755,7 +1859,7 @@ def test_generated_configs_have_clearvoice_identity_and_restore_settings():
     echo_conf = clearvoice._pw_conf_echo_cancel(monitor_mode=True)
     intermediate_echo_conf = clearvoice._pw_conf_echo_cancel(is_intermediate=True)
 
-    speaker_conf = clearvoice.SPEAKER_CHAIN_CONF.read_text()
+    speaker_conf = _framework_profile().chain
     for conf in (filter_conf, echo_conf, intermediate_echo_conf):
         assert 'application.id = "org.clearvoice.ClearVoice"' in conf
         assert "clearvoice.client = true" in conf
@@ -2301,7 +2405,16 @@ def test_restart_into_speaker_only_graph_restores_mic_default_even_if_nc_turns_o
     with (
         patch.object(manager, "_kill_all"),
         patch.object(clearvoice, "pw_wait_for_nodes_gone", side_effect=nodes_gone),
-        patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
+        patch.object(
+            clearvoice,
+            "pactl_list_sinks",
+            return_value=[
+                {
+                    "name": "alsa_output.speakers",
+                    "properties": {"alsa.components": "HDA:10ec0285,f111000b,00100002"},
+                }
+            ],
+        ),
         patch.object(clearvoice, "pw_get_default_sink", return_value="alsa_output.speakers"),
         patch.object(clearvoice, "pw_get_sink_active_port", return_value="analog-output-speaker"),
         patch.object(manager, "_start_playback_output"),

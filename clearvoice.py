@@ -17,7 +17,9 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from pathlib import Path
+from typing import NamedTuple
 
 import gi
 
@@ -109,8 +111,8 @@ LADSPA_SEARCH_PATHS = [
     str(Path.home() / ".ladspa"),
 ]
 
-# Speaker enhancement config (ships with the project)
-SPEAKER_CHAIN_CONF = Path(__file__).parent / "speaker-chain.conf"
+# Speaker profiles (speakers/<id>/): user ones first, then the ones shipped with the app.
+SPEAKER_PROFILE_DIRS = (CONFIG_DIR / "speakers", Path(__file__).parent / "speakers")
 SPEAKER_SINK_NAME = "clearvoice_speakers"
 ORPHAN_PROCESS_PATTERN = r"^pipewire -c .*/clearvoice/"
 # Coalesce bursts of graph events (Bluetooth connects emit several) into one route probe.
@@ -124,30 +126,19 @@ ICON_OFF = "microphone-sensitivity-muted-symbolic"  # slashed — disabled
 log = logging.getLogger(APP_ID)
 
 
-# ── Mic Geometry Presets ──────────────────────────────────────────────────────
+# ── Mic Spacing ───────────────────────────────────────────────────────────────
 
-MIC_PRESETS = {
-    "laptop-dual-50mm": {
-        "label": "Dual 50mm (Aftershock)",
-        "geometry": "-0.025,0,0,0.025,0,0",
-    },
-    "laptop-dual-60mm": {
-        "label": "Dual 60mm (ThinkPad/Dell)",
-        "geometry": "-0.03,0,0,0.03,0,0",
-    },
-    "laptop-dual-75mm": {
-        "label": "Dual 75mm (Framework 13)",
-        "geometry": "-0.0375,0,0,0.0375,0,0",
-    },
-    "laptop-dual-40mm": {
-        "label": "Dual 40mm (Compact)",
-        "geometry": "-0.02,0,0,0.02,0,0",
-    },
-    "webcam-stereo": {
-        "label": "Webcam Stereo 100mm",
-        "geometry": "-0.05,0,0,0.05,0,0",
-    },
+# The beamformer takes two mics on a line with the voice in front of them, so the
+# distance between the two mics is all it needs. Common spacings, in tray order.
+MIC_SPACING_PRESETS = {
+    40: "Compact laptop",
+    50: "Aftershock",
+    60: "ThinkPad / Dell",
+    75: "Framework Laptop 13",
+    100: "Stereo webcam",
 }
+MIC_SPACING_DEFAULT_MM = 50
+MIC_SPACING_RANGE_MM = (10, 500)
 
 
 # ── Default Config ────────────────────────────────────────────────────────────
@@ -173,15 +164,14 @@ DEFAULT_CONFIG = {
     },
     "beamforming": {
         "enabled": False,
-        "preset": "laptop-dual-50mm",
-        "custom_geometry": None,
+        "mic_spacing_mm": MIC_SPACING_DEFAULT_MM,
     },
     "echo_cancellation": {
         "enabled": False,
     },
     "speaker_enhancement": {
         "enabled": True,
-        "virtual_bass": False,
+        "options": {},  # {speaker profile id: {option id: checked}}
     },
     "studio_voice": {
         "enabled": True,
@@ -208,6 +198,7 @@ def load_config() -> dict:
         try:
             with open(CONFIG_FILE) as f:
                 saved = json.load(f)
+            _migrate_legacy_config(saved)
             _deep_merge(config, saved)
         except (json.JSONDecodeError, OSError) as exc:
             log.warning("Failed to load config: %s", exc)
@@ -228,6 +219,8 @@ def load_config() -> dict:
         )
         nc["model"] = "stock"
     nc["latency_ms"] = _clamp_latency_ms(nc.get("latency_ms", 35))
+    bf = config["beamforming"]
+    bf["mic_spacing_mm"] = _clamp_mic_spacing_mm(bf.get("mic_spacing_mm"))
     return config
 
 
@@ -236,6 +229,39 @@ def _clamp_latency_ms(value) -> int:
         return max(10, min(200, int(value)))
     except (TypeError, ValueError, OverflowError):
         return 35
+
+
+def _clamp_mic_spacing_mm(value) -> int:
+    low, high = MIC_SPACING_RANGE_MM
+    try:
+        return max(low, min(high, round(float(value))))
+    except (TypeError, ValueError, OverflowError):
+        return MIC_SPACING_DEFAULT_MM
+
+
+def _migrate_legacy_config(saved: dict):
+    """Move settings saved before 1.0 to their current keys."""
+    speakers = saved.get("speaker_enhancement")
+    if isinstance(speakers, dict) and speakers.pop("virtual_bass", False) is True:
+        options = speakers.setdefault("options", {}).setdefault("framework-13-pro", {})
+        options.setdefault("virtual-bass", True)
+    beamforming = saved.get("beamforming")
+    if not isinstance(beamforming, dict):
+        return
+    preset = beamforming.pop("preset", None)
+    geometry = beamforming.pop("custom_geometry", None)
+    if "mic_spacing_mm" in beamforming:
+        return
+    try:
+        if geometry:
+            points = [float(value) for value in geometry.split(",")]
+            beamforming["mic_spacing_mm"] = round(math.dist(points[:3], points[3:]) * 1000)
+        elif match := re.fullmatch(r"laptop-dual-(\d+)mm", str(preset)):
+            beamforming["mic_spacing_mm"] = int(match[1])
+        elif preset == "webcam-stereo":
+            beamforming["mic_spacing_mm"] = 100
+    except (AttributeError, ValueError):
+        pass
 
 
 def save_config(config: dict):
@@ -419,21 +445,10 @@ def pw_pipewire_versions() -> tuple[str | None, str | None]:
         return None, None
 
 
-def serialize_mic_geometry(geometry: str) -> str:
-    """Validate two microphone points and serialize them for the WebRTC backend."""
-    if not isinstance(geometry, str):
-        raise ValueError("geometry must be comma-separated numeric coordinates")
-    try:
-        values = [float(value.strip()) for value in geometry.split(",")]
-    except ValueError as exc:
-        raise ValueError("geometry must contain numeric coordinates") from exc
-    if len(values) != 6:
-        raise ValueError("geometry must contain exactly two microphone points")
-    if not all(math.isfinite(value) for value in values):
-        raise ValueError("geometry coordinates must be finite")
-    if values[:3] == values[3:]:
-        raise ValueError("microphone points must be distinct")
-    return json.dumps([values[:3], values[3:]], separators=(",", ":"), allow_nan=False)
+def mic_geometry(spacing_mm: int) -> str:
+    """Two mics *spacing_mm* apart on the x axis, in the WebRTC backend's format (meters)."""
+    half = spacing_mm / 2000
+    return json.dumps([[-half, 0.0, 0.0], [half, 0.0, 0.0]], separators=(",", ":"))
 
 
 def _private_aec_plugin_path() -> Path | None:
@@ -668,6 +683,21 @@ def pw_get_sink_active_port(sink_name: str) -> str | None:
             active_port = sink.get("active_port")
             return active_port if isinstance(active_port, str) else None
     return None
+
+
+def pw_sink_alsa_components(sink_name: str) -> str | None:
+    """The card's alsa.components for *sink_name* ("" if none), or None if unqueryable."""
+    sinks = pactl_list_sinks()
+    if sinks is None:
+        return None
+    return next(
+        (
+            str((sink.get("properties") or {}).get("alsa.components", ""))
+            for sink in sinks
+            if sink.get("name") == sink_name
+        ),
+        "",
+    )
 
 
 # Class-of-device form factors that play into the room even when they have a mic.
@@ -1569,35 +1599,98 @@ def _pw_conf_filter_chain(
     )
 
 
-_VIRTUAL_BASS_BLOCK = re.compile(
-    r"^[ \t]*# virtual-bass: begin\n.*?^[ \t]*# virtual-bass: end\n", re.MULTILINE | re.DOTALL
-)
+class SpeakerOption(NamedTuple):
+    """A tray checkbox: the chain keeps its `# option <id>: begin/end` blocks while checked."""
+
+    id: str
+    label: str
+    default: bool
 
 
-def _speaker_chain_conf(physical_sink: str, virtual_bass: bool) -> str:
-    """The shipped speaker-chain template, playing into this machine's physical sink.
+class SpeakerProfile(NamedTuple):
+    """A speaker chain tuned for specific speakers: speakers/<id>/{profile.toml,chain.conf}."""
 
-    Relative convolver `filename`s resolve beside the template, so the impulse
-    response ships next to it wherever the app is installed. The template's two
-    `virtual-bass` blocks (nodes and links) are dropped unless `virtual_bass`.
+    id: str
+    name: str
+    match: tuple[str, ...]  # alsa.components prefixes of the sinks it is tuned for
+    options: tuple[SpeakerOption, ...]
+    chain: str  # chain.conf; its relative filenames resolve in `path`
+    path: Path
+
+    def matches(self, alsa_components: str) -> bool:
+        return any(alsa_components.startswith(prefix) for prefix in self.match)
+
+
+_SPEAKER_TARGET = re.compile(r'^(\s*target\.object\s*=\s*)"[^"]*"', re.MULTILINE)
+_OPTION_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
+_OPTION_BEGIN = re.compile(r"^[ \t]*# option (\S+): begin$", re.MULTILINE)
+
+
+def _option_blocks(option_id: str) -> re.Pattern:
+    marker = rf"^[ \t]*# option {re.escape(option_id)}:"
+    return re.compile(rf"{marker} begin\n.*?{marker} end\n", re.MULTILINE | re.DOTALL)
+
+
+def _load_speaker_profile(directory: Path) -> SpeakerProfile:
+    manifest = tomllib.loads((directory / "profile.toml").read_text())
+    chain = (directory / "chain.conf").read_text()
+    name, match = manifest.get("name"), manifest.get("match")
+    if not isinstance(name, str) or not name:
+        raise ValueError("name must be a non-empty string")
+    if not isinstance(match, list) or not match or not all(isinstance(p, str) and p for p in match):
+        raise ValueError("match must list alsa.components prefixes")
+    if len(_SPEAKER_TARGET.findall(chain)) != 1:
+        raise ValueError("chain.conf needs exactly one target.object")
+    begins = _OPTION_BEGIN.findall(chain)
+    options = []
+    for entry in manifest.get("option", []):
+        option = SpeakerOption(entry.get("id"), entry.get("label"), entry.get("default", False))
+        if not (
+            isinstance(option.id, str)
+            and _OPTION_ID.fullmatch(option.id)
+            and isinstance(option.label, str)
+            and option.label
+            and isinstance(option.default, bool)
+        ):
+            raise ValueError(f"option {entry} needs an id ([a-z0-9-]), a label and a true/false default")
+        count = begins.count(option.id)
+        if not count or len(_option_blocks(option.id).findall(chain)) != count:
+            raise ValueError(f"chain.conf needs closed '# option {option.id}: begin/end' blocks")
+        options.append(option)
+    ids = [option.id for option in options]
+    if len(set(ids)) != len(ids):
+        raise ValueError("option ids must be unique")
+    if undeclared := set(begins) - set(ids):
+        raise ValueError(f"chain.conf has blocks for undeclared options: {', '.join(sorted(undeclared))}")
+    return SpeakerProfile(directory.name, name, tuple(match), tuple(options), chain, directory)
+
+
+def load_speaker_profiles(dirs=SPEAKER_PROFILE_DIRS) -> list[SpeakerProfile]:
+    """Valid profiles in *dirs* order; a profile id found earlier hides later ones."""
+    profiles: dict[str, SpeakerProfile] = {}
+    for root in dirs:
+        for manifest in sorted(root.glob("*/profile.toml")):
+            if manifest.parent.name in profiles:
+                continue
+            try:
+                profiles[manifest.parent.name] = _load_speaker_profile(manifest.parent)
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                log.warning("Ignoring speaker profile %s: %s", manifest.parent, exc)
+    return list(profiles.values())
+
+
+def _speaker_chain_conf(profile: SpeakerProfile, physical_sink: str, checked: dict) -> str:
+    """*profile*'s chain playing into *physical_sink*, without its unchecked options' blocks.
+
+    Relative `filename`s (convolver impulse responses) resolve in the profile directory.
     """
-    template = SPEAKER_CHAIN_CONF.read_text()
-    conf, count = re.subn(
-        r'^(\s*target\.object\s*=\s*)"[^"]*"',
-        lambda match: f'{match.group(1)}"{physical_sink}"',
-        template,
-        flags=re.MULTILINE,
-    )
-    if count != 1:
-        raise OSError(f"{SPEAKER_CHAIN_CONF}: expected one target.object, found {count}")
-    stripped, blocks = _VIRTUAL_BASS_BLOCK.subn("", conf)
-    if blocks != 2:
-        raise OSError(f"{SPEAKER_CHAIN_CONF}: expected two virtual-bass blocks, found {blocks}")
-    if not virtual_bass:
-        conf = stripped
+    conf = _SPEAKER_TARGET.sub(lambda match: f'{match.group(1)}"{physical_sink}"', profile.chain)
+    for option in profile.options:
+        if not checked.get(option.id, option.default):
+            conf = _option_blocks(option.id).sub("", conf)
     return re.sub(
         r'(\bfilename\s*=\s*)"([^"/][^"]*)"',
-        lambda match: f'{match.group(1)}"{SPEAKER_CHAIN_CONF.parent / match.group(2)}"',
+        lambda match: f'{match.group(1)}"{profile.path / match.group(2)}"',
         conf,
     )
 
@@ -1606,7 +1699,7 @@ def _pw_conf_echo_cancel(
     target_source: str | None = None,
     monitor_mode: bool = False,
     beamforming: bool = False,
-    mic_geometry: str = "",
+    mic_spacing_mm: int = MIC_SPACING_DEFAULT_MM,
     source_name: str = EC_SOURCE_NAME,
     source_desc: str = EC_SOURCE_DESC,
     is_intermediate: bool = False,
@@ -1625,11 +1718,10 @@ def _pw_conf_echo_cancel(
     ]
     capture_props = ""
     if beamforming:
-        mic_geometry = serialize_mic_geometry(mic_geometry)
         aec_parts.extend(
             [
                 "webrtc.beamforming=true",
-                f"webrtc.mic-geometry={mic_geometry}",
+                f"webrtc.mic-geometry={mic_geometry(mic_spacing_mm)}",
                 "webrtc.target-direction=[1.5707963,0,1]",
             ]
         )
@@ -1741,6 +1833,8 @@ class PipelineManager:
         self._base_mic_node: str | None = None
         self._input_gain_limit: int | None = None
         self._physical_sink: str | None = None
+        self._speaker_profiles = load_speaker_profiles()
+        self._speaker_profile: SpeakerProfile | None = None
         self._playback_sink: str | None = None
         self._headphone_mode = False
         self._bluetooth_headset: str | None = None
@@ -1812,9 +1906,15 @@ class PipelineManager:
     @property
     def spk_enabled(self) -> bool:
         return (
-            self.config.get("speaker_enhancement", {}).get("enabled", False)
+            self.config["speaker_enhancement"]["enabled"]
+            and self._speaker_profile is not None
             and not self._speakers_bypassed
         )
+
+    @property
+    def speaker_profile(self) -> SpeakerProfile | None:
+        """The speaker profile matched to the physical sink at the last start."""
+        return self._speaker_profile
 
     @property
     def studio_enabled(self) -> bool:
@@ -1946,6 +2046,15 @@ class PipelineManager:
             save_config(self.config)
             return current
         return None
+
+    def _match_speaker_profile(self) -> SpeakerProfile | None:
+        """The first speaker profile tuned for the physical sink's hardware."""
+        if not self._physical_sink or not self._speaker_profiles:
+            return None
+        components = pw_sink_alsa_components(self._physical_sink)
+        if components is None:  # PipeWire did not answer: keep the last match
+            return self._speaker_profile
+        return next((p for p in self._speaker_profiles if p.matches(components)), None)
 
     def detect_headphone_mode(self) -> bool | None:
         """Return the currently confirmed route without changing stored mode."""
@@ -2162,24 +2271,26 @@ class PipelineManager:
                 physical_sink, self.config["headphone_gain_percent"]
             )
             return
-        if not self.spk_enabled or not SPEAKER_CHAIN_CONF.is_file():
-            if not self.spk_enabled:
-                self._set_physical_playback(
-                    physical_sink, self.config["speaker_gain_percent"]
-                )
-            else:
-                log.warning("Speaker chain config not found; using physical speakers")
-                self._set_physical_playback(
-                    physical_sink, self.config["speaker_gain_percent"]
-                )
+        if not self.spk_enabled:
+            self._set_physical_playback(
+                physical_sink, self.config["speaker_gain_percent"]
+            )
             return
 
+        profile = self._speaker_profile
+        checked = self.config["speaker_enhancement"]["options"].get(profile.id, {})
         pw_set_node_volume(physical_sink, 100)
-        virtual_bass = self.config["speaker_enhancement"].get("virtual_bass", False)
-        log.info("Spawning speaker-chain process (virtual bass %s)", "on" if virtual_bass else "off")
+        log.info(
+            "Spawning speaker-chain process (%s%s)",
+            profile.name,
+            "".join(
+                f"; {option.id} {'on' if checked.get(option.id, option.default) else 'off'}"
+                for option in profile.options
+            ),
+        )
         try:
             conf_path = RUNTIME_DIR / "speaker-chain.conf"
-            conf_path.write_text(_speaker_chain_conf(physical_sink, virtual_bass))
+            conf_path.write_text(_speaker_chain_conf(profile, physical_sink, checked))
             with open(RUNTIME_DIR / "speaker-chain.log", "a") as spk_log:
                 spk_log.write(
                     f"\n--- speaker-chain start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
@@ -2686,6 +2797,7 @@ class PipelineManager:
         self._input_gain_limit = None
         self._playback_sink = None
         self._physical_sink = self._resolve_physical_sink()
+        self._speaker_profile = self._match_speaker_profile()
         self._refresh_headphone_mode()
         self._bluetooth_headset = self.detect_bluetooth_headset()
 
@@ -2702,7 +2814,6 @@ class PipelineManager:
 
         needs_mic = self.nc_enabled or self.ec_needed
         source = None
-        bf_geometry = ""
         private_aec_plugin = None
 
         if needs_mic:
@@ -2730,18 +2841,6 @@ class PipelineManager:
                     f"{REQUIRED_PIPEWIRE_SERIES}.x (got {compiled or 'unknown'}/"
                     f"{linked or 'unknown'})"
                 )
-            try:
-                custom = self.config["beamforming"].get("custom_geometry")
-                geometry = custom or MIC_PRESETS.get(
-                    self.config["beamforming"].get(
-                        "preset", "laptop-dual-50mm"
-                    ),
-                    {},
-                ).get("geometry", "")
-                serialize_mic_geometry(geometry)
-                bf_geometry = geometry
-            except ValueError as exc:
-                return self._fail_start(f"Invalid beamforming geometry: {exc}")
             if not pw_source_has_separate_fl_fr(source):
                 return self._fail_start(
                     "Beamforming requires separate FL and FR output ports on the selected source"
@@ -2795,7 +2894,7 @@ class PipelineManager:
                     target_source=source,
                     monitor_mode=self.aec_enabled,
                     beamforming=self.bf_enabled,
-                    mic_geometry=bf_geometry,
+                    mic_spacing_mm=self.config["beamforming"]["mic_spacing_mm"],
                     source_name=ec_out_name,
                     source_desc=ec_out_desc,
                     is_intermediate=self.nc_enabled,
@@ -3367,27 +3466,27 @@ class ClearVoiceTray:
         self._mi_bf.connect("toggled", self._on_bf)
         m.append(self._mi_bf)
 
-        # Geometry presets sub
-        mi_geo = Gtk.MenuItem(label="    Mic Geometry")
+        # Mic spacing sub
+        mi_geo = Gtk.MenuItem(label="    Mic Spacing")
         sub_geo = Gtk.Menu()
         mi_geo.set_submenu(sub_geo)
         m.append(mi_geo)
 
-        cur_preset = self.config["beamforming"].get("preset", "laptop-dual-50mm")
-        grp2 = []
-        for key, preset in MIC_PRESETS.items():
-            ri = Gtk.RadioMenuItem(
-                label=preset["label"], group=grp2[0] if grp2 else None
-            )
-            ri.set_active(cur_preset == key)
-            ri.connect("toggled", self._on_geo_preset, key)
+        self._mi_spacing: dict[int, Gtk.RadioMenuItem] = {}
+        group = None
+        for spacing, label in MIC_SPACING_PRESETS.items():
+            ri = Gtk.RadioMenuItem(label=f"{spacing} mm  ({label})", group=group)
+            group = group or ri
+            ri.connect("toggled", self._on_mic_spacing_preset, spacing)
             sub_geo.append(ri)
-            grp2.append(ri)
-
+            self._mi_spacing[spacing] = ri
         sub_geo.append(Gtk.SeparatorMenuItem())
-        mi_custom = Gtk.MenuItem(label="Custom...")
-        mi_custom.connect("activate", self._on_geo_custom)
-        sub_geo.append(mi_custom)
+        self._mi_spacing_custom = Gtk.RadioMenuItem(label="Custom…", group=group)
+        self._spacing_custom_handler = self._mi_spacing_custom.connect(
+            "activate", self._on_mic_spacing_custom
+        )
+        sub_geo.append(self._mi_spacing_custom)
+        self._sync_mic_spacing_menu()
 
         # ── Echo Cancellation ──
         self._mi_aec = Gtk.CheckMenuItem(label="Echo Cancellation")
@@ -3395,21 +3494,15 @@ class ClearVoiceTray:
         self._mi_aec.connect("toggled", self._on_aec)
         m.append(self._mi_aec)
 
-        m.append(Gtk.SeparatorMenuItem())
-
-        # ── Speaker Enhancement ──
+        # ── Speaker Enhancement: shown while a speaker profile matches (_sync_speaker_menu) ──
+        self._spk_separator = Gtk.SeparatorMenuItem()
+        m.append(self._spk_separator)
         self._mi_spk = Gtk.CheckMenuItem(label="Speaker Enhancement")
-        self._mi_spk.set_active(
-            self.config.get("speaker_enhancement", {}).get("enabled", False)
-        )
+        self._mi_spk.set_active(self.config["speaker_enhancement"]["enabled"])
         self._mi_spk.connect("toggled", self._on_spk)
         m.append(self._mi_spk)
-        self._mi_vb = Gtk.CheckMenuItem(label="    Virtual Bass")
-        self._mi_vb.set_active(
-            self.config.get("speaker_enhancement", {}).get("virtual_bass", False)
-        )
-        self._mi_vb.connect("toggled", self._on_virtual_bass)
-        m.append(self._mi_vb)
+        self._spk_option_items: list[Gtk.CheckMenuItem] = []
+        self._menu_speaker_profile: SpeakerProfile | None = None
 
         m.append(Gtk.SeparatorMenuItem())
 
@@ -3800,23 +3893,22 @@ class ClearVoiceTray:
         if self.pipeline.running:
             self._async_restart()
 
-    def _on_geo_preset(self, item, key):
+    def _on_mic_spacing_preset(self, item, spacing: int):
+        if item.get_active():
+            self._set_mic_spacing(spacing)
+
+    def _on_mic_spacing_custom(self, item):
+        # A radio item also gets "activate" when another item in its group takes over.
         if not item.get_active():
             return
-        self.config["beamforming"]["preset"] = key
-        self.config["beamforming"]["custom_geometry"] = None
-        save_config(self.config)
-        if self.pipeline.running and self.pipeline.bf_enabled:
-            self._async_restart()
-
-    def _on_geo_custom(self, _item):
-        dialog = Gtk.Dialog(title="Custom Mic Geometry", transient_for=None, flags=0)
+        dialog = Gtk.Dialog(title="Mic Spacing", transient_for=None, flags=0)
         dialog.add_buttons(
             Gtk.STOCK_CANCEL,
             Gtk.ResponseType.CANCEL,
             Gtk.STOCK_OK,
             Gtk.ResponseType.OK,
         )
+        dialog.set_default_response(Gtk.ResponseType.OK)
         box = dialog.get_content_area()
         box.set_spacing(8)
         box.set_margin_start(12)
@@ -3826,38 +3918,46 @@ class ClearVoiceTray:
 
         lbl = Gtk.Label(
             label=(
-                "Mic coordinates in meters, comma-separated:\n"
-                "  x1,y1,z1,x2,y2,z2\n\n"
-                "Example (2 mics, 60mm apart):\n"
-                "  -0.03,0,0,0.03,0,0"
+                "Distance between your two microphones, centre to centre, in mm.\n"
+                "Laptop mics are usually two pinholes either side of the webcam:\n"
+                "measure between them, or look the spacing up in the spec sheet."
             )
         )
         lbl.set_xalign(0)
         box.add(lbl)
 
-        entry = Gtk.Entry()
-        entry.set_placeholder_text("-0.03,0,0,0.03,0,0")
-        cur = self.config["beamforming"].get("custom_geometry", "")
-        if cur:
-            entry.set_text(cur)
-        box.add(entry)
+        low, high = MIC_SPACING_RANGE_MM
+        spin = Gtk.SpinButton.new_with_range(low, high, 1)
+        spin.set_value(self.config["beamforming"]["mic_spacing_mm"])
+        spin.set_activates_default(True)
+        box.add(spin)
 
         dialog.show_all()
-        if dialog.run() == Gtk.ResponseType.OK:
-            text = entry.get_text().strip()
-            if text:
-                try:
-                    serialize_mic_geometry(text)
-                except ValueError as exc:
-                    self._show_error(f"Invalid geometry: {exc}")
-                    dialog.destroy()
-                    return
-                self.config["beamforming"]["custom_geometry"] = text
-                self.config["beamforming"]["preset"] = "custom"
-                save_config(self.config)
-                if self.pipeline.running and self.pipeline.bf_enabled:
-                    self._async_restart()
+        response = dialog.run()
+        spin.update()  # commit a typed value that was not confirmed with Enter
+        spacing = spin.get_value_as_int()
         dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self._set_mic_spacing(spacing)
+        self._sync_mic_spacing_menu()  # a cancelled dialog leaves Custom picked
+
+    def _set_mic_spacing(self, spacing: int):
+        if spacing == self.config["beamforming"]["mic_spacing_mm"]:
+            return
+        self.config["beamforming"]["mic_spacing_mm"] = spacing
+        save_config(self.config)
+        self._sync_mic_spacing_menu()
+        if self.pipeline.running and self.pipeline.bf_enabled:
+            self._async_restart()
+
+    def _sync_mic_spacing_menu(self):
+        """Pick the saved spacing's preset, else Custom labelled with the spacing."""
+        spacing = self.config["beamforming"]["mic_spacing_mm"]
+        custom = spacing not in MIC_SPACING_PRESETS
+        self._mi_spacing_custom.set_label(f"Custom: {spacing} mm…" if custom else "Custom…")
+        # set_active() emits activate, which would reopen the Custom dialog.
+        with self._mi_spacing_custom.handler_block(self._spacing_custom_handler):
+            (self._mi_spacing_custom if custom else self._mi_spacing[spacing]).set_active(True)
 
     def _on_aec(self, item):
         self.config["echo_cancellation"]["enabled"] = item.get_active()
@@ -3866,18 +3966,42 @@ class ClearVoiceTray:
             self._async_restart()
 
     def _on_spk(self, item):
-        if "speaker_enhancement" not in self.config:
-            self.config["speaker_enhancement"] = {}
         self.config["speaker_enhancement"]["enabled"] = item.get_active()
         save_config(self.config)
         if self.pipeline.running:
             self._async_restart()
 
-    def _on_virtual_bass(self, item):
-        self.config.setdefault("speaker_enhancement", {})["virtual_bass"] = item.get_active()
+    def _on_speaker_option(self, item, profile_id: str, option_id: str):
+        options = self.config["speaker_enhancement"]["options"]
+        options.setdefault(profile_id, {})[option_id] = item.get_active()
         save_config(self.config)
         if self.pipeline.running and self.pipeline.spk_enabled:
             self._async_restart()
+
+    def _sync_speaker_menu(self):
+        """Show the speaker section, with its profile's options, only for a matched profile."""
+        profile = self.pipeline.speaker_profile
+        self._spk_separator.set_visible(profile is not None)
+        self._mi_spk.set_visible(profile is not None)
+        if profile is self._menu_speaker_profile:
+            return
+        self._menu_speaker_profile = profile
+        for item in self._spk_option_items:
+            item.destroy()
+        self._spk_option_items = []
+        if profile is None:
+            return
+        self._mi_spk.set_label(f"Speaker Enhancement ({profile.name})")
+        checked = self.config["speaker_enhancement"]["options"].get(profile.id, {})
+        position = self.menu.get_children().index(self._mi_spk)
+        for option in profile.options:
+            position += 1
+            item = Gtk.CheckMenuItem(label=f"    {option.label}")
+            item.set_active(checked.get(option.id, option.default))
+            item.connect("toggled", self._on_speaker_option, profile.id, option.id)
+            item.show()
+            self.menu.insert(item, position)
+            self._spk_option_items.append(item)
 
     def _on_quit(self, _item):
         self._begin_shutdown()
@@ -4082,6 +4206,7 @@ class ClearVoiceTray:
             self.status_icon.set_from_icon_name(icon)
 
     def _update_status(self, nodes_active: bool = False):
+        self._sync_speaker_menu()
         if self.pipeline.running:
             parts = []
             if self.pipeline.nc_enabled:
