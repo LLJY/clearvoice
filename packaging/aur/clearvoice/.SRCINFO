@@ -1,0 +1,35 @@
+pkgbase = clearvoice
+	pkgdesc = PipeWire virtual microphone with DeepFilterNet noise cancellation (CPU or AMD XDNA2 NPU), beamforming and echo cancellation (tray app)
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/LLJY/clearvoice
+	install = clearvoice.install
+	arch = x86_64
+	license = GPL-3.0-or-later
+	checkdepends = python-pytest
+	makedepends = git
+	makedepends = meson
+	makedepends = ninja
+	makedepends = pkgconf
+	makedepends = rust
+	makedepends = uv
+	makedepends = curl
+	depends = pipewire
+	depends = pipewire-pulse
+	depends = wireplumber>=0.5.15
+	depends = python>=3.11
+	depends = python-gobject
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = webrtc-audio-processing-0.3
+	depends = calf
+	depends = libdeep_filter_ladspa
+	depends = onnxruntime
+	depends = procps-ng
+	conflicts = clearvoice-git
+	options = !lto
+	options = !debug
+	source = clearvoice-1.0.0.tar.gz::https://github.com/LLJY/clearvoice/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = clearvoice

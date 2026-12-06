@@ -1,9 +1,8 @@
 # Maintainer: Lucas Lee Jing Yi <lucasleeeeeeeee@gmail.com>
-pkgname=clearvoice-git
-_pkgname=clearvoice
-pkgver=r0
+pkgname=clearvoice
+pkgver=1.0.0
 pkgrel=1
-pkgdesc="PipeWire virtual microphone with DeepFilterNet noise cancellation, beamforming and echo cancellation (tray app)"
+pkgdesc="PipeWire virtual microphone with DeepFilterNet noise cancellation (CPU or AMD XDNA2 NPU), beamforming and echo cancellation (tray app)"
 arch=('x86_64')
 url="https://github.com/LLJY/clearvoice"
 license=('GPL-3.0-or-later')
@@ -11,34 +10,28 @@ depends=(
   'pipewire'
   'pipewire-pulse'           # pactl
   'wireplumber>=0.5.15'      # wpctl; the policy script needs PermissionManager (0.5.15)
-  'python'
+  'python>=3.11'             # tomllib
   'python-gobject'
   'gtk3'
   'libayatana-appindicator'
   'webrtc-audio-processing-0.3'  # private legacy beamformer backend
-  'calf'                     # speaker chain LV2 plugins
+  'calf'                     # Studio Voice and speaker profile LV2 plugins
   'libdeep_filter_ladspa'    # stock DeepFilterNet LADSPA (AUR: libdeep_filter_ladspa-bin)
   'onnxruntime'              # DFN3-LL int8 backend (/usr/lib/libonnxruntime.so.1)
   'procps-ng'                # pgrep
 )
 makedepends=('git' 'meson' 'ninja' 'pkgconf' 'rust' 'uv' 'curl')
 checkdepends=('python-pytest')
-provides=("$_pkgname")
-conflicts=("$_pkgname")
+conflicts=('clearvoice-git')
 install=clearvoice.install
 # The DFN3-LL exporter and the PipeWire/DeepFilterNet sources are fetched at build time
 # and pinned by commit and sha256 inside the build scripts.
 options=('!lto' '!debug')
-source=("$_pkgname::git+https://github.com/LLJY/clearvoice.git")
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
-pkgver() {
-  cd "$_pkgname"
-  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
-}
-
 build() {
-  cd "$_pkgname"
+  cd "$pkgname-$pkgver"
   local stage="$srcdir/stage"
   export CARGO_HOME="$srcdir/cargo-home"
   export UV_CACHE_DIR="$srcdir/uv-cache"
@@ -57,17 +50,16 @@ build() {
 }
 
 check() {
-  cd "$_pkgname"
+  cd "$pkgname-$pkgver"
   python -s -m pytest -q test_clearvoice.py
 }
 
 package() {
-  cd "$_pkgname"
+  cd "$pkgname-$pkgver"
   cp -a "$srcdir/stage/." "$pkgdir/"
 
   install -Dm755 clearvoice.py "$pkgdir/usr/share/clearvoice/clearvoice.py"
-  install -Dm644 speaker-chain.conf "$pkgdir/usr/share/clearvoice/speaker-chain.conf"
-  install -Dm644 speaker-fir.wav "$pkgdir/usr/share/clearvoice/speaker-fir.wav"
+  cp -r --no-preserve=ownership speakers "$pkgdir/usr/share/clearvoice/speakers"
   install -Dm755 packaging/clearvoice.sh "$pkgdir/usr/bin/clearvoice"
 
   # WirePlumber loads fragments and scripts from $datadir for every user.

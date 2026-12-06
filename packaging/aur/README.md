@@ -1,27 +1,33 @@
-# clearvoice-git (Arch / AUR)
+# Arch / AUR packages
 
-Builds ClearVoice from GitHub `master` and installs it system-wide with an XDG
-autostart entry, so it starts at every graphical login.
+| Package | Builds |
+|---|---|
+| `clearvoice/` | the tagged release (`v$pkgver` source tarball from GitHub) |
+| `clearvoice-git/` | the latest `master` |
+
+Both install ClearVoice system-wide with an XDG autostart entry, so it starts at every
+graphical login. They conflict with each other.
 
 ## Install
 
-The stock DeepFilterNet LADSPA plugin comes from the AUR, so install it first,
-then build this package from the repo:
+The stock DeepFilterNet LADSPA plugin comes from the AUR, so install it first, then build
+one of the packages:
 
 ```bash
 paru -S libdeep_filter_ladspa-bin    # or yay / makepkg
-cd packaging/aur
+cd packaging/aur/clearvoice          # or clearvoice-git
 makepkg -si
 systemctl --user restart wireplumber pipewire-pulse   # load the ClearVoice policy once
 ```
 
-To publish to the AUR, copy `PKGBUILD`, `clearvoice.install` and `.SRCINFO` into
-the AUR git repo. After editing the PKGBUILD, regenerate `.SRCINFO` with
-`makepkg --printsrcinfo > .SRCINFO`.
+To publish to the AUR, copy a package directory's `PKGBUILD`, `clearvoice.install` and
+`.SRCINFO` into its AUR git repo. After editing a PKGBUILD, regenerate `.SRCINFO` with
+`makepkg --printsrcinfo > .SRCINFO`. For a new release, bump `pkgver` in
+`clearvoice/PKGBUILD` and pin the tarball with `updpkgsums`.
 
-## What it builds
+## What they build
 
-- the tray app (`/usr/bin/clearvoice`, `/usr/share/clearvoice/`)
+- the tray app and its speaker profiles (`/usr/bin/clearvoice`, `/usr/share/clearvoice/`)
 - the private legacy-WebRTC beamformer for the installed PipeWire 1.6.x series
   (`/usr/lib/clearvoice/spa-0.2/`)
 - the ClearVoice constant-latency LADSPA plugin with its DFN3-LL and FastEnhancer
@@ -32,6 +38,10 @@ the AUR git repo. After editing the PKGBUILD, regenerate `.SRCINFO` with
 The build needs network access: it clones PipeWire and DeepFilterNet at pinned
 commits, downloads the FastEnhancer models (SHA-256 verified) and the Python
 wheels used to export the DFN3-LL models. Expect several minutes.
+
+The XDNA2 NPU backend (`dfn3-ll-npu`) is not packaged: it compiles against the machine's
+NPU at build time. Run `./build-npu.sh` from a checkout; the packaged app picks it up from
+`~/.local/lib/clearvoice/npu`.
 
 Rebuild the package after PipeWire moves to a new major.minor series; the
 beamformer is pinned per series.
