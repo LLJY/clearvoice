@@ -28,7 +28,7 @@ install=clearvoice.install
 # and pinned by commit and sha256 inside the build scripts.
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('70f8b3d7cd31fb1048bb752b114342a872130610439a3e824ef4c5da68af8f9a')
 
 build() {
   cd "$pkgname-$pkgver"
