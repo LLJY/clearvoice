@@ -4,8 +4,9 @@
 #   1. XRT 2.25.0 (the system xrt's ABI) + the amdxdna shim from xdna-driver 1.8, with
 #      the shim's MAP_LOCKED dropped (its 64 MB heap exceeds the default 8 MB memlock).
 #   2. mlir-aie/IRON + Peano wheels in a venv; compile the design to an xclbin.
-#   3. libcv_npu.so (plugin/npu/host/cv_npu.cpp), RPATH $ORIGIN, beside the private XRT.
-# Installs into ~/.local/lib/clearvoice/npu, or $CLEARVOICE_NPU_DIR when set.
+#   3. libcv_npu.so (plugin/npu/host/cv_npu.cpp), RPATH $ORIGIN/lib, beside the private XRT.
+# Installs into a versioned directory behind the symlink ~/.local/lib/clearvoice/npu (or
+# $CLEARVOICE_NPU_DIR), swapped atomically; the previous version is kept for running hosts.
 # Needs: the amdxdna kernel driver, xrt (headers), cmake, ninja, git, g++, uv, boost.
 set -euo pipefail
 
@@ -29,13 +30,21 @@ SYSTEM_PYTHON=/usr/bin/python3
 [[ -e /dev/accel/accel0 ]] || { echo "No NPU device node (/dev/accel/accel0; amdxdna driver)" >&2; exit 1; }
 mkdir -p "$CACHE"
 
-checkout() {  # dir url rev
+checkout() {  # dir url rev (a commit SHA or refs/tags/...)
     if [[ ! -d "$1/.git" ]]; then
         git init -q "$1"
         git -C "$1" remote add origin "$2"
     fi
-    if [[ "$(git -C "$1" rev-parse -q --verify HEAD^{commit} 2>/dev/null)" != "$(git -C "$1" rev-parse -q --verify "$3^{commit}" 2>/dev/null)" ]]; then
-        git -C "$1" fetch -q --depth 1 origin "$3"
+    local want have
+    want="$(git -C "$1" rev-parse -q --verify "$3^{commit}" 2>/dev/null || true)"
+    have="$(git -C "$1" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null || true)"
+    # An empty clone resolves neither: fetch unless the wanted commit is checked out.
+    if [[ -z "$want" || "$want" != "$have" ]]; then
+        if [[ "$3" == refs/* ]]; then
+            git -C "$1" fetch -q --depth 1 origin "+$3:$3"   # keep the tag so reruns resolve it
+        else
+            git -C "$1" fetch -q --depth 1 origin "$3"
+        fi
         git -C "$1" checkout -q --force FETCH_HEAD
     fi
 }
@@ -94,10 +103,24 @@ g++ -O2 -std=c++17 -shared -fPIC -fvisibility=hidden -I"$STAGE" \
 rm -rf "$STAGE/dfn_npu_layout.h" "$STAGE"/*.prj
 chmod 755 "$STAGE"
 
+# Publish atomically: the new version gets its own directory and the symlink is swapped
+# with rename(2), so a host opening the backend sees either the old or the new install.
 mkdir -p "$(dirname "$INSTALL_DIR")"
-rm -rf "$INSTALL_DIR.new"
-mv "$STAGE" "$INSTALL_DIR.new"
+VERSION_DIR="$INSTALL_DIR.$(date +%Y%m%d%H%M%S)"
+mv "$STAGE" "$VERSION_DIR"
 trap - EXIT
-rm -rf "$INSTALL_DIR"
-mv "$INSTALL_DIR.new" "$INSTALL_DIR"
-echo "Installed DFN3-LL NPU backend: $INSTALL_DIR"
+previous="$(readlink "$INSTALL_DIR" 2>/dev/null || true)"
+if [[ -d "$INSTALL_DIR" && ! -L "$INSTALL_DIR" ]]; then
+    previous="$(basename "$INSTALL_DIR").legacy"   # a pre-symlink install
+    rm -rf "$INSTALL_DIR.legacy"
+    mv "$INSTALL_DIR" "$INSTALL_DIR.legacy"
+fi
+ln -sfn "$(basename "$VERSION_DIR")" "$INSTALL_DIR.link"
+mv -T "$INSTALL_DIR.link" "$INSTALL_DIR"
+for old in "$INSTALL_DIR".*; do   # keep the new and the previous version only
+    case "$(basename "$old")" in
+        "$(basename "$VERSION_DIR")" | "$previous") ;;
+        *) rm -rf "$old" ;;
+    esac
+done
+echo "Installed DFN3-LL NPU backend: $INSTALL_DIR -> $(basename "$VERSION_DIR")"

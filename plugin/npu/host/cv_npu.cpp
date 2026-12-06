@@ -3,11 +3,15 @@
 // One dispatch per hop over four buffers: X (the features and their two previous
 // frames), W (static weights), SA (previous state, read) and SB (this hop's state and
 // outputs, written). Two runs with SA/SB swapped alternate, so state never leaves the
-// device memory. dfn_npu_layout.h is generated with the xclbin (dfn_npu.py --export).
+// device memory. dfn_npu_layout.h is generated with the xclbin (dfn_npu.py --export); its
+// BUILD_ID is also the weights file's trailer, so this library only runs the artifacts it
+// was built against.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -27,6 +31,10 @@ std::vector<char> read_file(const std::string &path) {
   return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
 
+// A hop takes about 1 ms; one that has not completed after this is treated as a device
+// failure (the plugin then goes dry and ClearVoice falls back to stock).
+constexpr std::chrono::milliseconds HOP_TIMEOUT{200};
+
 struct CvNpu {
   xrt::device device{0};
   xrt::hw_context context;
@@ -35,6 +43,7 @@ struct CvNpu {
   xrt::run runs[2];
   int cur = 0;              // runs[cur] reads s[cur], writes s[cur ^ 1]
   bool state_dirty = true;  // s[] zeroed on the host, not yet synced
+  bool failed = false;      // a hop timed out or failed: the device state is unknown
   float erb[3][NB_ERB] = {};
   float spec[3][2 * NB_DF] = {};
 
@@ -54,8 +63,10 @@ struct CvNpu {
     insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
     const auto weights = read_file(dir + "/dfn3_ll_npu.weights");
-    if (weights.size() != W_BYTES)
-      throw std::runtime_error("dfn3_ll_npu.weights does not match the xclbin's layout");
+    const size_t id_len = sizeof BUILD_ID - 1;
+    if (weights.size() != W_BYTES + id_len ||
+        std::memcmp(weights.data() + W_BYTES, BUILD_ID, id_len) != 0)
+      throw std::runtime_error(dir + " holds NPU artifacts from another build; rerun ./build-npu.sh");
     x = xrt::bo(device, X_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
     w = xrt::bo(device, W_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
     std::memcpy(w.map<char *>(), weights.data(), W_BYTES);
@@ -83,9 +94,12 @@ struct CvNpu {
     std::memset(spec, 0, sizeof spec);
     cur = 0;
     state_dirty = true;
+    failed = false;
   }
 
   void hop(const float *feat_erb, const float *feat_spec, float *lsnr, float *mask, float *coefs) {
+    if (failed)
+      throw std::runtime_error("NPU failed earlier; reset the backend");
     if (state_dirty) {
       for (auto &bo : s)
         bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -101,9 +115,13 @@ struct CvNpu {
     x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
 
     runs[cur].start();
-    const auto state = runs[cur].wait();
-    if (state != ERT_CMD_STATE_COMPLETED)
+    const auto state = runs[cur].wait(HOP_TIMEOUT);
+    if (state != ERT_CMD_STATE_COMPLETED) {
+      failed = true;
+      if (state == ERT_CMD_STATE_TIMEOUT)
+        runs[cur].abort();  // synchronous: the device no longer writes these buffers
       throw std::runtime_error("NPU hop did not complete (state " + std::to_string(state) + ")");
+    }
     xrt::bo &out = s[cur ^ 1];
     out.sync(XCL_BO_SYNC_BO_FROM_DEVICE, S_OUT_END - S_OUT_BEGIN, S_OUT_BEGIN);
     cur ^= 1;
@@ -123,6 +141,15 @@ struct CvNpu {
       const int f = k / 10, q = f / 24;
       const float *p = reinterpret_cast<const float *>(sb + S_CONVP + q * COUT + CONVP_P);
       coefs[k] = coef_t + p[(f % 24) * 16 + k % 10];
+    }
+    bool finite = std::isfinite(*lsnr);
+    for (int i = 0; i < NB_ERB; i++)
+      finite &= std::isfinite(mask[i]);
+    for (int k = 0; k < NB_DF * 10; k++)
+      finite &= std::isfinite(coefs[k]);
+    if (!finite) {
+      failed = true;  // NaN/Inf now lives in the device state too
+      throw std::runtime_error("NPU hop produced non-finite outputs");
     }
   }
 };

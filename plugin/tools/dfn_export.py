@@ -685,8 +685,8 @@ def reorder_reference(reference):
     return {stage: {name: reference[stage][name] for name in MAIN_OUTPUTS[stage]} for stage in STAGES}
 
 
-def apply_stages(lsnr):
-    minimum, max_erb, max_df = THRESHOLDS
+def apply_stages(lsnr, thresholds=THRESHOLDS):
+    minimum, max_erb, max_df = thresholds
     if lsnr < minimum:
         return False, True, False
     if lsnr > max_erb:
@@ -696,7 +696,7 @@ def apply_stages(lsnr):
     return True, False, True
 
 
-def quantization_metrics(fp32, quantized):
+def quantization_metrics(fp32, quantized, thresholds=THRESHOLDS):
     ref_lsnr = fp32["enc"]["lsnr"].reshape(-1)
     q_lsnr = quantized["enc"]["lsnr"].reshape(-1)
     lsnr_max = float(np.max(np.abs(ref_lsnr - q_lsnr)))
@@ -709,8 +709,8 @@ def quantization_metrics(fp32, quantized):
         np.sqrt(np.mean(np.square(coef_diff, dtype=np.float64)))
         / (np.sqrt(np.mean(np.square(coef_ref, dtype=np.float64))) + 1e-30)
     )
-    ref_decisions = [apply_stages(float(value)) for value in ref_lsnr]
-    quant_decisions = [apply_stages(float(value)) for value in q_lsnr]
+    ref_decisions = [apply_stages(float(value), thresholds) for value in ref_lsnr]
+    quant_decisions = [apply_stages(float(value), thresholds) for value in q_lsnr]
     flips = float(np.mean([left != right for left, right in zip(ref_decisions, quant_decisions)]))
     return {
         "lsnr_max_abs_db": lsnr_max,

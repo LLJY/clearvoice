@@ -577,17 +577,25 @@ def unpack(s, lsnr_b):
 
 
 def export(out_dir):
-    """Write dfn3_ll_npu.{xclbin,insts,weights} and dfn_npu_layout.h (the host shim's)."""
+    """Write dfn3_ll_npu.{xclbin,insts,weights} and dfn_npu_layout.h (the host shim's).
+
+    BUILD_ID hashes the three artifacts; it ends the weights file and is compiled into
+    the shim, which refuses artifacts from any other export.
+    """
+    import hashlib
+
     sys.path.insert(0, str(HERE.parents[1]))
     from plugin.npu.dfn_oracle import Oracle
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     iron.set_current_device(from_name("npu2", n_cols=None))
-    dfn_hop.specialize().compile(xclbin_path=str(out / "dfn3_ll_npu.xclbin"),
-                                 inst_path=str(out / "dfn3_ll_npu.insts"))
+    xclbin, insts = out / "dfn3_ll_npu.xclbin", out / "dfn3_ll_npu.insts"
+    dfn_hop.specialize().compile(xclbin_path=str(xclbin), inst_path=str(insts))
     oracle = Oracle("int8", "fp32", "bf16")
-    pack_weights(oracle).tofile(out / "dfn3_ll_npu.weights")
+    weights = pack_weights(oracle).tobytes()
+    build_id = hashlib.sha256(xclbin.read_bytes() + insts.read_bytes() + weights).hexdigest()[:32]
+    (out / "dfn3_ll_npu.weights").write_bytes(weights + build_id.encode())
     consts = {
         "NB_ERB": 32, "NB_DF": 96, "N_CORES": N_CORES, "U": U, "TILE": TILE, "COUT": COUT,
         "X_ERB": X_ERB, "X_SPEC": X_SPEC, "X_BYTES": X_BYTES, "W_BYTES": W_BYTES,
@@ -598,7 +606,17 @@ def export(out_dir):
              "#pragma once", "#include <cstddef>"]
     lines += [f"constexpr size_t {k} = {v};" for k, v in consts.items()]
     lines.append(f"constexpr float LSNR_BIAS = {float(oracle.lsnr.b[0])!r}f;")
+    lines.append(f'constexpr char BUILD_ID[] = "{build_id}";')
     (out / "dfn_npu_layout.h").write_text("\n".join(lines) + "\n")
+
+
+# Quality gate vs ORT fp32: the shipped int8 graph's errors (3.74 dB, 0.0049, 0.00045,
+# 0.036 on this signal) with headroom for the bf16 convs; stage flips may exceed the int8
+# graph's by at most FLIP_MARGIN at every threshold set.
+LIMITS = {"lsnr_max_abs_db": 4.0, "m_max_abs": 0.01, "m_rms": 0.002, "coefs_relative_rms": 0.05}
+FLIP_MARGIN = 0.01
+THRESHOLD_SETS = {"defaults": (-15.0, 35.0, 35.0), "df at 20 dB": (-15.0, 35.0, 20.0),
+                  "erb at 10, df at 5 dB": (-15.0, 10.0, 5.0)}
 
 
 def main():
@@ -625,6 +643,8 @@ def main():
         ref["lsnr"] = 1 / (1 + np.exp(-(emb @ oracle.lsnr.w[:, 0] + oracle.lsnr.b[0]))) * 50 - 15
         lsnr, m, coefs = npu(fe, fs)
         for name, a in (("lsnr", lsnr), ("m", m), ("coefs", coefs)):
+            if not np.all(np.isfinite(a)):
+                sys.exit(f"FAIL: hop {t}: non-finite {name} from the NPU")
             got[name].append(a)
             worst[name] = max(worst.get(name, 0.0), float(np.abs(a - ref[name].reshape(np.shape(a))).max()))
         if t in (0, 1, 2, 5, 10, 100, 299):
@@ -638,11 +658,25 @@ def main():
     for name, paths in (("ort-fp32", FP32), ("ort-int8", INT8)):
         states = {s: graph_info(paths[s])[1] for s in STAGES}
         ref[name] = run_sequence(stage_sessions(paths), states, features, frames)
-    print("quality vs ort-fp32 (lsnr dB max, m max/rms, coefs rel rms, stage flips):")
-    for label, r in (("ort-int8", ref["ort-int8"]), ("npu", npu_out)):
-        q = quantization_metrics(ref["ort-fp32"], r)
-        print(f"  {label:<10} {q['lsnr_max_abs_db']:.3f}  {q['m_max_abs']:.5f}/{q['m_rms']:.6f}"
-              f"  {q['coefs_relative_rms']:.4f}  {q['apply_stages_flip_fraction']:.3f}")
+    fp32_lsnr = ref["ort-fp32"]["enc"]["lsnr"]
+    print(f"fp32 lsnr range on this signal: {fp32_lsnr.min():.1f} .. {fp32_lsnr.max():.1f} dB")
+    print("quality vs ort-fp32 (lsnr dB max, m max/rms, coefs rel rms):")
+    q = {label: quantization_metrics(ref["ort-fp32"], r)
+         for label, r in (("ort-int8", ref["ort-int8"]), ("npu", npu_out))}
+    for label, m in q.items():
+        print(f"  {label:<10} {m['lsnr_max_abs_db']:.3f}  {m['m_max_abs']:.5f}/{m['m_rms']:.6f}"
+              f"  {m['coefs_relative_rms']:.4f}")
+    failures = [f"{k} {q['npu'][k]:.4g} > {limit}" for k, limit in LIMITS.items() if q["npu"][k] > limit]
+    print("stage flips vs ort-fp32 (int8 graph / npu):")
+    for label, thresholds in THRESHOLD_SETS.items():
+        flips = {name: quantization_metrics(ref["ort-fp32"], r, thresholds)["apply_stages_flip_fraction"]
+                 for name, r in (("ort-int8", ref["ort-int8"]), ("npu", npu_out))}
+        print(f"  {label:<22} {flips['ort-int8']:.3f} / {flips['npu']:.3f}")
+        if flips["npu"] > flips["ort-int8"] + FLIP_MARGIN:
+            failures.append(f"flips at {label} {flips['npu']:.3f} > int8 {flips['ort-int8']:.3f} + {FLIP_MARGIN}")
+    if failures:
+        sys.exit("FAIL: " + "; ".join(failures))
+    print("PASS")
 
 
 if __name__ == "__main__":
