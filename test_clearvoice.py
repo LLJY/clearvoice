@@ -1385,6 +1385,13 @@ def test_output_route_uses_headphone_or_speaker_gain():
         ):
             speaker._start_playback_output()
     assert set_sink.call_args_list[-1].args == (clearvoice.SPEAKER_SINK_NAME, 80)
+    # Echo cancellation references what the speakers play: the chain's output in the
+    # physical sink, not the chain sink's monitor of its unprocessed input.
+    speaker._base_mic_node = "mic"
+    speaker.config["echo_cancellation"]["enabled"] = True
+    pairs = speaker._aec_link_pairs()
+    assert (f"{physical_sink}:monitor_FL", "clearvoice_ec_sink:input_FL") in pairs
+    assert (f"{physical_sink}:monitor_FR", "clearvoice_ec_sink:input_FR") in pairs
 
 
 def _active_beamforming_manager():

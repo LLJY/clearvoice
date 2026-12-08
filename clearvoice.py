@@ -2452,7 +2452,13 @@ class PipelineManager:
             (f"{source}:capture_FR", "clearvoice_ec_capture:input_FR"),
         ]
         if self.aec_enabled:
-            reference = self._playback_sink
+            # The speaker chain's own monitor carries its unprocessed input; the
+            # physical sink's monitor carries what the speakers actually play.
+            reference = (
+                self._physical_sink
+                if self._playback_sink == SPEAKER_SINK_NAME
+                else self._playback_sink
+            )
             if reference:
                 pairs.extend(
                     [
