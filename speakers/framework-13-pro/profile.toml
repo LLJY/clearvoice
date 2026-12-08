@@ -1,4 +1,5 @@
-# Framework's Dolby (DAX3) speaker tuning for the Laptop 13 Pro, ported to PipeWire.
+# Framework's Dolby (DAX3) speaker tuning for the Laptop 13 Pro, ported to PipeWire: the
+# speaker correction plus the Music profile's voicing and +3 dB volume boost.
 # chain.conf's header records the source tuning and how each stage was mapped.
 name = "Framework Laptop 13 Pro"
 
@@ -6,6 +7,8 @@ name = "Framework Laptop 13 Pro"
 # the Laptop 13 AMD Ryzen AI 300 board (F111:000B), which shares its chassis and speakers.
 match = ["HDA:10ec0285,f111000f", "HDA:10ec0285,f111000b"]
 
+# Not part of Framework's tuning (Dolby ships it disabled on this laptop): the
+# converter's reconstruction of Dolby's virtual bass, off by default.
 [[option]]
 id = "virtual-bass"
 label = "Virtual Bass"

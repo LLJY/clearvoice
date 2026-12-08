@@ -14,7 +14,7 @@ ClearVoice loads profiles from two places, in this order:
 
 | Profile | Speakers |
 |---|---|
-| `framework-13-pro` | Framework Laptop 13 Pro and Laptop 13 (AMD Ryzen AI 300): Framework's Dolby tuning, with an optional Virtual Bass |
+| `framework-13-pro` | Framework Laptop 13 Pro and Laptop 13 (AMD Ryzen AI 300): Framework's Dolby speaker correction with the Music profile's voicing and +3 dB boost. Optional Virtual Bass (Dolby ships it disabled on this laptop) |
 
 ## Layout
 
