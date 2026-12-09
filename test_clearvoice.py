@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import io
 import json
 import re
 import tempfile
@@ -27,6 +28,7 @@ def _bare_tray(manager):
     tray._route_event_pending = False
     tray._mic_event_pending = False
     tray._mic_event_deferred = False
+    tray._route_event_deferred = False
     tray._health_restart_pending = False
     tray._quitting = False
     tray._enable_converge_lock = threading.Lock()
@@ -306,7 +308,7 @@ def test_pipewire_monitor_tracks_external_virtual_mic_links():
     assert [item.args[0] for item in callback.call_args_list] == [True, False]
 
 
-def test_pipewire_monitor_requests_reconcile_only_for_active_link_removal():
+def test_pipewire_monitor_requests_reconcile_for_echo_cancel_link_changes():
     def graph(target_name):
         return [
             _node("clearvoice_source", 1),
@@ -331,12 +333,14 @@ def test_pipewire_monitor_requests_reconcile_only_for_active_link_removal():
     removed = [{"id": 5, "type": None, "info": None}]
     active_reconcile = Mock()
     active = clearvoice.PipeWireMonitor(
-        Mock(), on_link_removed=active_reconcile
+        Mock(), on_links_changed=active_reconcile
     )
     standby_reconcile = Mock()
     standby = clearvoice.PipeWireMonitor(
-        Mock(), on_link_removed=standby_reconcile
+        Mock(), on_links_changed=standby_reconcile
     )
+    relink_reconcile = Mock()
+    relinked = clearvoice.PipeWireMonitor(Mock(), on_links_changed=relink_reconcile)
     with patch.object(clearvoice.GLib, "idle_add"):
         active._check_diff(json.dumps(graph("Recorder")).encode())
         assert active.nodes_active
@@ -346,18 +350,38 @@ def test_pipewire_monitor_requests_reconcile_only_for_active_link_removal():
         assert not standby.nodes_active
         standby._check_diff(json.dumps(removed).encode())
 
+        # An echo-cancel input linked while idle (e.g. relinked by the session manager).
+        relinked._check_diff(json.dumps(graph("clearvoice_ec_sink")).encode())
+        assert not relinked.nodes_active
+
     active_reconcile.assert_called_once_with()
     standby_reconcile.assert_not_called()
+    relink_reconcile.assert_called_once_with()
 
 
-def test_process_health_and_link_reconcile_timers_have_separate_cadences():
-    tray = _bare_tray(Mock())
-    with patch.object(clearvoice.GLib, "timeout_add_seconds") as timeout:
-        tray._register_periodic_checks()
-    assert timeout.call_args_list == [
-        call(2, tray._on_health_tick),
-        call(10, tray._on_reconcile_tick),
-    ]
+def test_pipewire_monitor_parses_its_stream_and_restarts_after_pw_dump_exits():
+    first = [_node("alsa_input.mic", 7)]
+    second = [_node("alsa_input.usb", 8)]
+    stream = (json.dumps(first, indent=2) + "\n" + json.dumps(second, indent=2) + "\n").encode()
+    resync = Mock()
+    monitor = clearvoice.PipeWireMonitor(Mock(), on_links_changed=resync)
+    monitor._enabled = True
+    monitor._resync_links = True  # as after a restart
+    monitor._proc = Mock(stdout=io.BytesIO(stream))
+    with (
+        patch.object(clearvoice.GLib, "idle_add"),
+        patch.object(clearvoice.GLib, "timeout_add_seconds") as timeout,
+    ):
+        monitor._read_loop()
+    assert set(monitor._objects) == {7, 8}
+    resync.assert_called_once_with()  # links reconciled once, after the first full dump
+    timeout.assert_called_once_with(clearvoice.MONITOR_RESTART_SECONDS, monitor._restart)
+    with patch.object(monitor, "_spawn_locked") as spawn:
+        assert monitor._restart() is False
+        monitor.stop()
+        assert monitor._restart() is False  # quit won the race: no new pw-dump
+    spawn.assert_called_once_with()
+    assert monitor._resync_links
 
 
 def test_deepfilter_worker_detection_and_rtkit_promotion():
@@ -1275,11 +1299,8 @@ def test_bluetooth_headset_detection_requires_a_mic_and_a_worn_form_factor():
     manager = clearvoice.PipelineManager(_config())
 
     def detect(sinks, cards):
-        with (
-            patch.object(clearvoice, "pactl_list_sinks", return_value=sinks),
-            patch.object(clearvoice, "pactl_list_cards", return_value=cards),
-        ):
-            return manager.detect_bluetooth_headset()
+        with patch.object(clearvoice, "pactl_list_cards", return_value=cards):
+            return manager.detect_bluetooth_headset(sinks)
 
     assert detect([analog], [analog_card]) is None
     assert detect([analog, jbl, boombox], [analog_card, jbl_card, boombox_card]) is None
@@ -1539,9 +1560,8 @@ def test_filter_link_pairs_only_stereo_front_left_to_mono_capture():
     warning.assert_not_called()
 
 
-def test_standby_disconnect_failure_is_retried_from_periodic_reconcile_backstop():
+def test_failed_standby_disconnect_is_retried_after_a_delay():
     manager = _active_beamforming_manager()
-    tray = _bare_tray(manager)
     manager._mic_demand = False
     manager._demand_revision = 2
     manager._ec_proc = Mock(pid=41, poll=Mock(return_value=None))
@@ -1554,12 +1574,19 @@ def test_standby_disconnect_failure_is_retried_from_periodic_reconcile_backstop(
             side_effect=[graph, graph_with_fl],
         ),
         patch.object(clearvoice, "pw_link_ports", side_effect=[False, True, True]) as link,
-        patch.object(manager, "_request_mic_reconcile", wraps=manager._request_mic_reconcile),
+        patch.object(clearvoice.GLib, "timeout_add_seconds") as timeout,
     ):
-        assert tray._on_reconcile_tick()
+        manager._request_mic_reconcile()
         manager._reconcile_thread.join(2)
-        assert tray._on_reconcile_tick()
+        timeout.assert_called_once_with(
+            clearvoice.RECONCILE_RETRY_SECONDS, manager._on_reconcile_retry, 4
+        )
+        assert manager._on_reconcile_retry(4) is False
         manager._reconcile_thread.join(2)
+    with patch.object(manager, "_request_mic_reconcile") as request:
+        assert manager._on_reconcile_retry(3) is False  # from a replaced pipeline
+    request.assert_not_called()
+    timeout.assert_called_once()  # the retry succeeded, so nothing more is scheduled
     assert [call.args + (call.kwargs["connect"],) for call in link.call_args_list] == [
         ("mic:capture_FL", "clearvoice_ec_capture:input_FL", False),
         ("mic:capture_FR", "clearvoice_ec_capture:input_FR", False),
@@ -1853,7 +1880,7 @@ def test_unknown_route_keeps_last_confirmed_mode():
     manager._route_confirmed = True
 
     with patch.object(clearvoice, "pw_get_sink_active_port", return_value="unknown-port"):
-        manager._refresh_headphone_mode()
+        manager._refresh_headphone_mode([])
 
     assert manager.headphone_mode
 
@@ -2596,7 +2623,7 @@ def test_monitor_signals_route_changes_but_not_volume_or_clearvoice_nodes():
 
 def test_route_events_coalesce_into_one_probe():
     tray = _bare_tray(clearvoice.PipelineManager(_config()))
-    tray._on_route_tick = Mock(return_value=True)
+    tray._probe_route = Mock()
     tray._on_mic_event = Mock()
     with patch.object(clearvoice.GLib, "timeout_add") as timeout_add:
         for _ in range(3):
@@ -2605,7 +2632,7 @@ def test_route_events_coalesce_into_one_probe():
         delay, callback = timeout_add.call_args.args
         assert delay == clearvoice.ROUTE_EVENT_DEBOUNCE_MS
         assert callback() is False
-        tray._on_route_tick.assert_called_once_with()
+        tray._probe_route.assert_called_once_with()
         tray._on_mic_event.assert_called_once_with()  # an input port may have moved
         tray._on_route_event()
         assert timeout_add.call_count == 2
@@ -2741,6 +2768,35 @@ def test_mic_event_during_a_restart_or_start_is_rechecked_when_it_finishes():
         tray._enable_converge_running = False
         tray._finish_enabled_converge(True, True, "")
     assert tray._async_restart.call_count == 2
+
+
+def test_route_event_during_a_restart_or_probe_is_rechecked_when_it_finishes():
+    manager = clearvoice.PipelineManager(_config())
+    manager._running = True
+    tray = _bare_tray(manager)
+    with (
+        patch.object(clearvoice.GLib, "timeout_add", side_effect=lambda _delay, fn: fn()),
+        patch.object(clearvoice.GLib, "idle_add", side_effect=lambda fn, *args: fn(*args)),
+        patch.object(
+            clearvoice.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)
+        ),
+        patch.object(clearvoice, "pactl_list_sinks", return_value=[]) as sinks,
+        patch.object(manager, "route_changed", return_value=False),
+        patch.object(tray, "_on_mic_event"),
+    ):
+        # A headphone plug while a restart is in flight: its route snapshot may predate it.
+        tray._route_restart_pending = True
+        tray._on_route_event()
+        sinks.assert_not_called()
+        tray._finish_async_restart(True, "ok", True)
+        assert sinks.call_count == 1
+        # And one arriving while the previous probe is still running.
+        tray._route_probe_pending = True
+        tray._on_route_event()
+        assert sinks.call_count == 1
+        tray._on_route_probe_complete(None, None)
+        assert sinks.call_count == 2
+    assert not tray._route_event_deferred
 
 
 def _launch_running_filter_chain(manager, runtime: Path, model: str):

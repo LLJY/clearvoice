@@ -118,6 +118,13 @@ SPEAKER_SINK_NAME = "clearvoice_speakers"
 ORPHAN_PROCESS_PATTERN = r"^pipewire -c .*/clearvoice/"
 # Coalesce bursts of graph events (Bluetooth connects emit several) into one route probe.
 ROUTE_EVENT_DEBOUNCE_MS = 150
+# The graph monitor (pw-dump --monitor) restarts this long after it exits.
+MONITOR_RESTART_SECONDS = 2
+# A failed link reconcile retries after 2, 4, 8, 16 and 32 s, then waits for the next event.
+RECONCILE_RETRY_SECONDS = 2
+RECONCILE_RETRY_LIMIT = 5
+# Echo-cancel inputs: linked only while an external client consumes the virtual mic.
+AEC_INPUT_NODES = frozenset({"clearvoice_ec_capture", "clearvoice_ec_sink"})
 
 # Icons (3 states)
 ICON_ACTIVE = "audio-input-microphone-high"  # full bars — processing audio
@@ -674,9 +681,10 @@ def pactl_list_cards() -> list[dict] | None:
     return _pactl_list("cards")
 
 
-def pw_get_sink_active_port(sink_name: str) -> str | None:
-    """Return the active port for exactly *sink_name*, if known."""
-    sinks = pactl_list_sinks()
+def pw_get_sink_active_port(sink_name: str, sinks: list[dict] | None = None) -> str | None:
+    """Return the active port for exactly *sink_name*, if known (from *sinks* if given)."""
+    if sinks is None:
+        sinks = pactl_list_sinks()
     if sinks is None:
         return None
     for sink in sinks:
@@ -865,24 +873,27 @@ class PipeWireMonitor:
     """Monitor whether an external client consumes the ClearVoice source.
 
     Fires *on_state_change(bool)* when a link to ``clearvoice_source``
-    appears or disappears. Zero CPU when nothing changes.
+    appears or disappears, and *on_links_changed()* when an echo-cancel link
+    vanishes while active or appears while idle. Zero CPU when nothing changes.
     """
 
     def __init__(
         self,
         on_state_change: callable,
-        on_link_removed=None,
+        on_links_changed=None,
         on_route_change=None,
         on_sources_change=None,
     ):
         self.on_state_change = on_state_change
-        self.on_link_removed = on_link_removed
+        self.on_links_changed = on_links_changed
         self.on_route_change = on_route_change
         self.on_sources_change = on_sources_change
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()  # serializes start, restart and stop
         self._active = False
         self._enabled = False
+        self._resync_links = False  # reconcile links after a restarted monitor's first dump
         self._objects: dict[int, dict] = {}
         self._route_signature: frozenset | None = None
         self._source_signature: frozenset | None = None
@@ -892,9 +903,14 @@ class PipeWireMonitor:
         return self._active
 
     def start(self):
+        with self._lock:
+            self._enabled = True
+            self._spawn_locked()
+
+    def _spawn_locked(self):
         if self._thread and self._thread.is_alive():
             return
-        self._enabled = True
+        self._objects = {}  # the new process's initial dump repopulates the graph
         self._proc = subprocess.Popen(
             [
                 "pw-dump",
@@ -905,46 +921,65 @@ class PipeWireMonitor:
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=0,  # unbuffered
         )
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
         log.info("PipeWire monitor started")
 
     def stop(self):
-        self._enabled = False
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+        with self._lock:
+            self._enabled = False
+            proc, self._proc = self._proc, None
+        if proc and proc.poll() is None:
+            proc.terminate()
             try:
-                self._proc.wait(timeout=2)
+                proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-        self._proc = None
+                proc.kill()
 
     def _read_loop(self):
         """Read pw-dump --monitor output, parse JSON chunks by bracket depth."""
+        proc = self._proc
         try:
-            buf = b""
+            chunks: list[bytes] = []
             depth = 0
-            initial_done = False
             while self._enabled:
-                line = self._proc.stdout.readline()
+                line = proc.stdout.readline()
                 if not line:
                     break  # EOF
-                buf += line
+                chunks.append(line)
                 depth += line.count(b"[") + line.count(b"{")
                 depth -= line.count(b"]") + line.count(b"}")
-                if depth == 0 and buf.strip():
-                    if initial_done:
-                        # Only parse diff events, skip initial dump
-                        self._check_diff(buf)
-                    else:
-                        # Initial dump done — check starting state
-                        self._check_diff(buf)
-                        initial_done = True
-                    buf = b""
+                if depth == 0:
+                    raw = b"".join(chunks)
+                    chunks = []
+                    if raw.strip():
+                        self._check_diff(raw)
+                        if self._resync_links:
+                            # Links may have changed while no monitor was watching.
+                            self._resync_links = False
+                            if self.on_links_changed:
+                                self.on_links_changed()
         except Exception as exc:
             log.debug("PipeWire monitor read error: %s", exc)
+        if not self._enabled:
+            return
+        # PipeWire restarted or pw-dump died: without the monitor, mic demand and route
+        # events stop, so start a new one.
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        log.warning("PipeWire monitor exited; restarting in %d s", MONITOR_RESTART_SECONDS)
+        GLib.timeout_add_seconds(MONITOR_RESTART_SECONDS, self._restart)
+
+    def _restart(self):
+        with self._lock:
+            if self._enabled:
+                self._resync_links = True
+                self._spawn_locked()
+        return False
 
     def _check_diff(self, raw: bytes):
         """Update the graph snapshot and detect external source consumers."""
@@ -955,6 +990,7 @@ class PipeWireMonitor:
         if not isinstance(objects, list):
             return
 
+        added_links = []
         for obj in objects:
             if not isinstance(obj, dict):
                 continue
@@ -965,13 +1001,15 @@ class PipeWireMonitor:
                 previous = self._objects.get(object_id)
                 if (
                     self._active
-                    and self.on_link_removed
+                    and self.on_links_changed
                     and previous
                     and previous.get("type") == "PipeWire:Interface:Link"
                 ):
-                    self.on_link_removed()
+                    self.on_links_changed()
                 self._objects.pop(object_id, None)
             else:
+                if obj.get("type") == "PipeWire:Interface:Link" and object_id not in self._objects:
+                    added_links.append(object_id)
                 self._objects[object_id] = obj
 
         nodes = {
@@ -1011,6 +1049,20 @@ class PipeWireMonitor:
         if now_active != self._active:
             self._active = now_active
             GLib.idle_add(self.on_state_change, now_active)
+
+        # While idle the echo-cancel inputs stay unlinked; a link appearing there (e.g. a
+        # session-manager relink) needs a reconcile to remove it.
+        if not self._active and self.on_links_changed and any(
+            nodes.get(
+                ports.get(self._objects[link_id].get("info", {}).get("input-port-id"), {}).get(
+                    "node.id"
+                ),
+                {},
+            ).get("node.name")
+            in AEC_INPUT_NODES
+            for link_id in added_links
+        ):
+            self.on_links_changed()
 
         route_signature = _route_signature(self._objects.values())
         if (
@@ -1870,6 +1922,8 @@ class PipelineManager:
         self._reconcile_requested = False
         self._reconcile_running = False
         self._reconcile_thread: threading.Thread | None = None
+        self._reconcile_retry_pending = False
+        self._reconcile_retries = 0
         self._generation = 0
         self._shutdown_requested = False
         self._plugin_fallback = False
@@ -2058,9 +2112,10 @@ class PipelineManager:
 
     # ── Output Route Resolution ──
 
-    def _resolve_physical_sink(self) -> str | None:
+    def _resolve_physical_sink(self, sinks: list[dict] | None = None) -> str | None:
         """Use the original non-ClearVoice sink as the route authority."""
-        sinks = pactl_list_sinks()
+        if sinks is None:
+            sinks = pactl_list_sinks()
         sink_names = {sink.get("name") for sink in sinks or []}
         previous = self.config.get("previous_default_sink")
         if (
@@ -2087,20 +2142,26 @@ class PipelineManager:
             return self._speaker_profile
         return next((p for p in self._speaker_profiles if p.matches(components)), None)
 
-    def detect_headphone_mode(self) -> bool | None:
-        """Return the currently confirmed route without changing stored mode."""
-        physical_sink = self._physical_sink or self._resolve_physical_sink()
+    def detect_headphone_mode(self, sinks: list[dict] | None) -> bool | None:
+        """Return the currently confirmed route without changing stored mode.
+
+        *sinks* is one `pactl_list_sinks()` result shared with the other route checks;
+        None (the query failed) means unknown.
+        """
+        if sinks is None:
+            return None
+        physical_sink = self._physical_sink or self._resolve_physical_sink(sinks)
         if not physical_sink:
             return None
-        active_port = pw_get_sink_active_port(physical_sink)
+        active_port = pw_get_sink_active_port(physical_sink, sinks)
         if active_port == "analog-output-headphones":
             return True
         if active_port == "analog-output-speaker":
             return False
         return None
 
-    def _refresh_headphone_mode(self):
-        mode = self.detect_headphone_mode()
+    def _refresh_headphone_mode(self, sinks: list[dict] | None):
+        mode = self.detect_headphone_mode(sinks)
         if mode is None:
             if not self._route_confirmed:
                 log.warning("Could not determine output route; defaulting to speaker mode")
@@ -2108,13 +2169,12 @@ class PipelineManager:
         self._headphone_mode = mode
         self._route_confirmed = True
 
-    def detect_bluetooth_headset(self) -> str | None:
+    def detect_bluetooth_headset(self, sinks: list[dict] | None) -> str | None:
         """Return the sink of a connected Bluetooth headset (output with a mic).
 
-        Mic-less Bluetooth outputs and loudspeakers are ignored. Keeps the current
-        headset if PipeWire cannot be queried.
+        Mic-less Bluetooth outputs and loudspeakers are ignored. *sinks* is one
+        `pactl_list_sinks()` result; None (the query failed) keeps the current headset.
         """
-        sinks = pactl_list_sinks()
         if sinks is None:
             return self._bluetooth_headset
         outputs = [
@@ -2435,6 +2495,7 @@ class PipelineManager:
                 revision = self._demand_revision
             try:
                 generation = None
+                links_ok = True
                 with self._lock:
                     if (
                         self._running
@@ -2442,7 +2503,12 @@ class PipelineManager:
                         and not self._shutdown_requested
                     ):
                         generation = self._generation
-                        self._reconcile_aec_links(active, revision, generation)
+                        links_ok = self._reconcile_aec_links(active, revision, generation)
+                if not links_ok:
+                    self._schedule_reconcile_retry(generation)
+                elif generation is not None:
+                    with self._demand_lock:
+                        self._reconcile_retries = 0
                 # The promotion wait (up to 10 s) runs outside the lifecycle lock so health
                 # ticks keep running; it cancels on generation/process/demand changes.
                 if generation is not None:
@@ -2456,6 +2522,29 @@ class PipelineManager:
                     continue
                 self._reconcile_running = False
                 return
+
+    def _schedule_reconcile_retry(self, generation: int):
+        """Retry a failed link reconcile with backoff; graph events still trigger one too."""
+        with self._demand_lock:
+            if (
+                generation != self._generation
+                or self._reconcile_retry_pending
+                or self._reconcile_retries >= RECONCILE_RETRY_LIMIT
+            ):
+                return
+            delay = RECONCILE_RETRY_SECONDS << self._reconcile_retries
+            self._reconcile_retries += 1
+            self._reconcile_retry_pending = True
+        GLib.timeout_add_seconds(delay, self._on_reconcile_retry, generation)
+
+    def _on_reconcile_retry(self, generation: int):
+        with self._demand_lock:
+            if generation != self._generation:
+                return False  # a restart reset the retries; this pipeline is gone
+            self._reconcile_retry_pending = False
+        if self._running:
+            self._request_mic_reconcile()
+        return False
 
     def _demand_is_current(
         self, active: bool, revision: int, generation: int, proc=None
@@ -2576,32 +2665,36 @@ class PipelineManager:
 
     def _reconcile_aec_links(
         self, active: bool, revision: int, generation: int
-    ):
+    ) -> bool:
+        """Link or unlink the echo-cancel inputs for *active*; False if a step failed."""
         if not self._base_mic_node or (not self.ec_needed and not (active and self.nc_enabled)):
-            return
+            return True
         objects = pw_dump_objects(manager=True)
         if objects is None:
-            log.warning("Could not inspect PipeWire links; retrying on next health check")
-            return
+            log.warning("Could not inspect PipeWire links; retrying")
+            return False
         pairs = self._aec_link_pairs()
         if active:
             pairs.extend(self._filter_capture_pairs(objects))
         missing = []
+        ok = True
         for pair in pairs:
             present = _pw_link_present(objects, *pair)
             if present is None:
                 log.warning(
                     "Could not unambiguously inspect PipeWire link %s -> %s", *pair
                 )
+                ok = False
             elif active and not present:
                 missing.append(pair)
             elif not active and present:
                 if not self._demand_is_current(False, revision, generation):
-                    return
-                pw_link_ports(*pair, connect=False)
+                    return True  # the demand change queued a newer reconcile
+                if not pw_link_ports(*pair, connect=False):
+                    ok = False
 
         if not active:
-            return
+            return ok
 
         added = []
 
@@ -2613,14 +2706,15 @@ class PipelineManager:
         for output_port, input_port in missing:
             if not self._demand_is_current(True, revision, generation):
                 rollback_added()
-                return
+                return True
             if not pw_link_ports(output_port, input_port, True):
                 rollback_added()
-                return
+                return False
             added.append((output_port, input_port))
             if not self._demand_is_current(True, revision, generation):
                 rollback_added()
-                return
+                return True
+        return ok
 
     def _reconcile_deepfilter(
         self, active: bool, revision: int, generation: int
@@ -2844,14 +2938,18 @@ class PipelineManager:
             return True, "Already running"
 
         self._generation += 1
+        with self._demand_lock:
+            self._reconcile_retries = 0
+            self._reconcile_retry_pending = False
         self._running = False
         self._base_mic_node = None
         self._input_gain_limit = None
         self._playback_sink = None
-        self._physical_sink = self._resolve_physical_sink()
+        sinks = pactl_list_sinks()
+        self._physical_sink = self._resolve_physical_sink(sinks)
         self._speaker_profile = self._match_speaker_profile()
-        self._refresh_headphone_mode()
-        self._bluetooth_headset = self.detect_bluetooth_headset()
+        self._refresh_headphone_mode(sinks)
+        self._bluetooth_headset = self.detect_bluetooth_headset(sinks)
 
         # Fail open even if an earlier start attempt did not reach the final stage.
         self._publish_lock_state(False)
@@ -3085,7 +3183,7 @@ class PipelineManager:
 
         prev_sink = self.config.get("previous_default_sink")
         # Keep a connected Bluetooth headset selected instead of moving playback to the speakers.
-        if prev_sink and not self.detect_bluetooth_headset():
+        if prev_sink and not self.detect_bluetooth_headset(pactl_list_sinks()):
             # Restore by name — find its node ID
             sink_id = pw_find_node_id(prev_sink)
             if sink_id:
@@ -3372,6 +3470,7 @@ class ClearVoiceTray:
         self._route_event_pending = False
         self._mic_event_pending = False
         self._mic_event_deferred = False
+        self._route_event_deferred = False
         self._health_restart_pending = False
         self._quitting = False
         self._enable_converge_lock = threading.Lock()
@@ -3400,15 +3499,13 @@ class ClearVoiceTray:
         self._update_icon()
         self._update_status()
 
-        self._register_periodic_checks()
-
-        # Jack-route probes run off the GTK thread.
-        GLib.timeout_add_seconds(2, self._on_route_tick)
+        # Process liveness; graph state (routes, mics, demand, links) is event-driven.
+        GLib.timeout_add_seconds(2, self._on_health_tick)
 
         # Event-driven node state monitor
         self._pw_monitor = PipeWireMonitor(
             on_state_change=self._on_pw_state_change,
-            on_link_removed=self.pipeline._request_mic_reconcile,
+            on_links_changed=self.pipeline._request_mic_reconcile,
             on_route_change=self._on_route_event,
             on_sources_change=self._on_mic_event,
         )
@@ -3417,10 +3514,6 @@ class ClearVoiceTray:
         # Start pipeline if enabled in config (off GTK thread)
         if self.config.get("enabled", True):
             self._request_enabled_converge(replay_mic=True)
-
-    def _register_periodic_checks(self):
-        GLib.timeout_add_seconds(2, self._on_health_tick)
-        GLib.timeout_add_seconds(10, self._on_reconcile_tick)
 
     # ── Menu Construction ──
 
@@ -3660,6 +3753,7 @@ class ClearVoiceTray:
         if self._quitting:
             return False
         self._replay_mic_event()
+        self._replay_route_event()
         if bool(self.config.get("enabled", True)) != enabled:
             return False
         if ok and self.pipeline.running != enabled:
@@ -4145,6 +4239,7 @@ class ClearVoiceTray:
         if route_restart:
             self._route_restart_pending = False
         self._replay_mic_event()
+        self._replay_route_event()
         if ok is None:
             return False
         self._update_icon()
@@ -4164,28 +4259,34 @@ class ClearVoiceTray:
 
     def _on_route_event_timeout(self):
         self._route_event_pending = False
-        self._on_route_tick()
+        self._probe_route()
         # A route change can switch the mic's input port in place (new gain ceiling).
         self._on_mic_event()
         return False
 
-    def _on_route_tick(self):
+    def _probe_route(self):
+        if self._quitting or not self.config.get("enabled", True):
+            return
         if (
-            self._quitting
-            or not self.config.get("enabled", True)
-            or not self.pipeline.running
-            or self.pipeline.transitioning
+            self.pipeline.transitioning
             or self._route_probe_pending
             or self._route_restart_pending
+            or self._enable_converge_running
         ):
-            return True
+            # A start, restart or probe in flight may have read the route before this
+            # event: check again once it finishes.
+            self._route_event_deferred = True
+            return
+        if not self.pipeline.running:
+            return
         self._route_probe_pending = True
 
         def _probe():
             try:
+                sinks = pactl_list_sinks()  # one query for both checks
                 route = (
-                    self.pipeline.detect_headphone_mode(),
-                    self.pipeline.detect_bluetooth_headset(),
+                    self.pipeline.detect_headphone_mode(sinks),
+                    self.pipeline.detect_bluetooth_headset(sinks),
                 )
             except Exception as exc:
                 log.warning("Could not probe output route: %s", exc)
@@ -4193,7 +4294,6 @@ class ClearVoiceTray:
             GLib.idle_add(self._on_route_probe_complete, *route)
 
         threading.Thread(target=_probe, daemon=True).start()
-        return True
 
     def _on_route_probe_complete(self, mode: bool | None, bluetooth_headset: str | None):
         self._route_probe_pending = False
@@ -4205,6 +4305,7 @@ class ClearVoiceTray:
             and self.pipeline.route_changed(mode, bluetooth_headset)
         ):
             self._async_restart(route_restart=True)
+        self._replay_route_event()
         return False
 
     def _on_mic_event(self):
@@ -4244,6 +4345,11 @@ class ClearVoiceTray:
         if self._mic_event_deferred:
             self._mic_event_deferred = False
             self._on_mic_event()
+
+    def _replay_route_event(self):
+        if self._route_event_deferred:
+            self._route_event_deferred = False
+            self._on_route_event()
 
     def _update_icon(self, nodes_active: bool = False):
         if not self.pipeline.running:
@@ -4311,14 +4417,6 @@ class ClearVoiceTray:
                     log.warning("Health check failed — restarting pipeline")
                 self._async_restart(health_restart=True)
         return True  # keep timer
-
-    def _on_reconcile_tick(self):
-        """Backstop event-driven link repair with a periodic graph check."""
-        if self._quitting:
-            return GLib.SOURCE_REMOVE
-        if self.pipeline.running:
-            self.pipeline._request_mic_reconcile()
-        return True
 
     @staticmethod
     def _show_error(msg: str):
