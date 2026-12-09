@@ -9,7 +9,6 @@ DESKTOP_DIR="$HOME/.config/autostart"
 APPLICATIONS_DIR="$HOME/.local/share/applications"
 WIREPLUMBER_CONFIG_DIR="$HOME/.config/wireplumber/wireplumber.conf.d"
 WIREPLUMBER_SCRIPT_DIR="$HOME/.local/share/wireplumber/scripts"
-PRIVATE_BEAMFORMER="$HOME/.local/lib/clearvoice/spa-0.2/aec/libspa-aec-webrtc.so"
 PRIVATE_CLEARVOICE_PLUGIN="$HOME/.local/lib/clearvoice/ladspa/libclearvoice_ladspa.so"
 
 # ── Dependency check ──────────────────────────────────────────────────────────
@@ -52,16 +51,16 @@ if [ "$ladspa_found" = false ]; then
 fi
 
 if [ -f "$PRIVATE_CLEARVOICE_PLUGIN" ]; then
-    echo "  OK: optional ClearVoice constant-latency LADSPA ($PRIVATE_CLEARVOICE_PLUGIN)"
+    echo "  OK: ClearVoice LADSPA: beamformer and constant-latency models ($PRIVATE_CLEARVOICE_PLUGIN)"
     # build-plugin.sh records the commit it built; plugin/ changes since then (new models
     # such as dfn3-ll-npu) are missing from the installed library until it is rebuilt.
     installed_rev="$(sed -n 's/^git=//p' "$PRIVATE_CLEARVOICE_PLUGIN.revision" 2>/dev/null || true)"
     if [[ -z "$installed_rev" ]] || ! git -C "$SCRIPT_DIR" diff --quiet "$installed_rev" HEAD -- plugin 2>/dev/null; then
-        echo "  WARNING: the installed ClearVoice LADSPA plugin is older than plugin/; its newer models will fall back to stock"
+        echo "  WARNING: the installed ClearVoice LADSPA plugin is older than plugin/; its newer models fall back to stock and beamforming may fail"
         echo "    Rebuild it with: $SCRIPT_DIR/build-plugin.sh"
     fi
 else
-    echo "  WARNING: optional ClearVoice LADSPA plugin missing; stock DeepFilterNet remains the default"
+    echo "  WARNING: ClearVoice LADSPA plugin missing; beamforming is unavailable and stock DeepFilterNet remains the default"
     echo "    Build it with: $SCRIPT_DIR/build-plugin.sh"
 fi
 if [ -e /dev/accel/accel0 ] && [ ! -f "$HOME/.local/lib/clearvoice/npu/libcv_npu.so" ]; then
@@ -115,9 +114,6 @@ cp "$SCRIPT_DIR/clearvoice-lock.lua" \
 
 echo "  Installed to $INSTALL_DIR/clearvoice.py"
 echo "  Installed WirePlumber base-mic policy"
-if [[ ! -f "$PRIVATE_BEAMFORMER" ]]; then
-    echo "  WARNING: private beamformer missing; run ./build-beamformer.sh"
-fi
 
 # ── Application and autostart entries ────────────────────────────────────────
 mkdir -p "$APPLICATIONS_DIR" "$DESKTOP_DIR"

@@ -12,9 +12,9 @@ cancellation then uses about 1 % of a CPU core instead of 15 %, at the same qual
 
 - **Noise cancellation** with a choice of models (below), an attenuation limit and the
   DeepFilterNet thresholds.
-- **Beamforming** for laptops and webcams with two mics: you set the distance between
-  them in the tray.
-- **Echo cancellation** against whatever plays on your speakers.
+- **Beamforming** for laptops and webcams with two mics, a native port of WebRTC's
+  beamformer: you set the distance between them in the tray.
+- **Echo cancellation** (WebRTC AEC3) against whatever plays on your speakers.
 - **Studio Voice**: a voice EQ, a de-esser and a limiter after the noise filter.
 - **Speaker enhancement** on laptops with a speaker profile (see
   [speakers/](speakers/README.md)). The shipped profile ports Framework's Dolby tuning for
@@ -67,8 +67,7 @@ Noise Model in the tray.
 ### Arch Linux
 
 Each [release](https://github.com/LLJY/clearvoice/releases/latest) has prebuilt packages
-of ClearVoice, the private beamformer and the constant-latency plugin, built for
-PipeWire 1.6.x:
+of ClearVoice and its LADSPA plugin (native beamformer and constant-latency models):
 
 | Package | CPU |
 |---|---|
@@ -96,14 +95,12 @@ your next login, or run `clearvoice`.
 ### From source
 
 Requirements: PipeWire 1.6, WirePlumber 0.5.15 or newer, Python 3.11 or newer with
-PyGObject, GTK 3, libayatana-appindicator, Calf, webrtc-audio-processing 0.3, onnxruntime,
+PyGObject, GTK 3, libayatana-appindicator, Calf, onnxruntime,
 and the [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) LADSPA plugin
-(`libdeep_filter_ladspa.so`). The build scripts also need `git`, `meson`, `ninja`, `cargo`,
-`curl` and `uv`.
+(`libdeep_filter_ladspa.so`). The build scripts also need `git`, `cargo`, `curl` and `uv`.
 
 ```bash
-./build-beamformer.sh   # private legacy-WebRTC beamformer for your PipeWire 1.6.x
-./build-plugin.sh       # optional: DFN3-LL and FastEnhancer models
+./build-plugin.sh       # native beamformer, DFN3-LL and FastEnhancer models
 ./build-npu.sh          # optional: the XDNA2 NPU backend
 ./deploy.sh             # installs the app, its WirePlumber policy and autostart entry
 systemctl --user restart wireplumber pipewire-pulse
@@ -114,7 +111,8 @@ Builds go to `~/.local/lib/clearvoice/` and take precedence over a packaged inst
 
 ## Setup
 
-- **Beamforming** needs a mic that delivers two channels (left and right). Under
+- **Beamforming** needs a mic that delivers two channels (left and right) and the
+  ClearVoice plugin (`./build-plugin.sh`; the packages include it). Under
   *Beamforming → Mic Spacing*, pick your laptop or choose *Custom…* and enter the
   centre-to-centre distance between the two mics in millimetres. Laptop mics are usually
   two pinholes either side of the webcam.

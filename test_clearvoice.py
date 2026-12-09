@@ -90,7 +90,7 @@ def _output_port(node_id, channel):
 
 
 def _managed_link_graph(linked=(), include_filter=False, filter_linked=()):
-    objects = [_node("mic", 1), _node("clearvoice_ec_capture", 2)]
+    objects = [_node("mic", 1), _node("clearvoice_bf_capture", 2)]
     for node_id, names, direction, first_id in (
         (1, ("capture_FL", "capture_FR"), "out", 10),
         (2, ("input_FL", "input_FR"), "in", 20),
@@ -239,31 +239,38 @@ def test_mic_spacing_is_clamped_and_pre_1_0_settings_carry_over():
     assert speakers == {"enabled": True, "options": {"framework-13-pro": {"virtual-bass": True}}}
 
 
-def test_echo_cancel_config_uses_modern_aec_and_beamformer_args():
-    aec_conf = clearvoice._pw_conf_echo_cancel(monitor_mode=True)
-    bf_conf = clearvoice._pw_conf_echo_cancel(beamforming=True, mic_spacing_mm=60)
+def test_echo_stage_chains_native_beamformer_into_stock_aec3():
+    plugin = "/usr/lib/clearvoice/ladspa/libclearvoice_ladspa.so"
+    both = clearvoice._pw_conf_echo_stage(
+        "mic", aec=True, beamformer_plugin=plugin, mic_spacing_mm=60
+    )
+    bf_only = clearvoice._pw_conf_echo_stage("mic", beamformer_plugin=plugin)
+    aec_only = clearvoice._pw_conf_echo_stage("mic", aec=True)
 
-    for arg in (
-        "webrtc.noise_suppression=false",
-        "webrtc.high_pass_filter=false",
-        "webrtc.gain_control=false",
-        "webrtc.voice_detection=false",
-        "webrtc.transient_suppression=false",
-    ):
-        assert arg in aec_conf
-        assert arg in bf_conf
-    assert "beamforming=0" not in aec_conf
-    assert "webrtc.beamforming=true" in bf_conf
-    assert "webrtc.mic-geometry=[[-0.03,0.0,0.0],[0.03,0.0,0.0]]" in bf_conf
-    assert "webrtc.target-direction=[1.5707963,0,1]" in bf_conf
-    for prop in (
-        "audio.rate = 48000",
-        "audio.channels = 2",
-        "audio.position = [ FL FR ]",
-        "stream.dont-remix = true",
-    ):
-        assert prop in bf_conf
-    assert bf_conf.count("node.autoconnect = false") == 2
+    for conf in (both, bf_only):
+        assert f"plugin = {plugin}" in conf
+        assert f"label  = {clearvoice.BEAMFORMER_LABEL}" in conf
+        for prop in (
+            'node.name = "clearvoice_bf_capture"',
+            "audio.channels = 2",
+            "audio.position = [ FL FR ]",
+            "stream.dont-remix = true",
+        ):
+            assert prop in conf
+    assert '"Mic spacing (mm)" = 60' in both
+    # The first stage takes the mic and only the last one publishes the source.
+    for conf in (both, bf_only, aec_only):
+        assert conf.count('target.object = "mic"') == 1
+        assert conf.count("media.class      = Audio/Source") == 1
+    assert 'node.name = "clearvoice_bf_out"' in both
+    assert both.count("audio.position = [ MONO ]") == 3
+    assert "libpipewire-module-echo-cancel" not in bf_only
+    assert "libpipewire-module-filter-chain" not in aec_only
+    assert "MONO" not in aec_only
+    for conf in (both, aec_only):
+        assert "library.name = aec/libspa-aec-webrtc" in conf
+        assert "webrtc.noise_suppression=false" in conf
+        assert "webrtc.beamforming" not in conf
 
 
 def test_pipewire_monitor_tracks_external_virtual_mic_links():
@@ -675,10 +682,10 @@ def test_active_mic_intent_is_reconciled_after_start_and_restart():
             manager._reconcile_thread.join(2)
 
     assert links == [
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", True),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", True),
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", True),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", True),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", True),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", True),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", True),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", True),
     ]
     assert manager._mic_demand
 
@@ -991,8 +998,8 @@ def test_opposing_mic_demand_updates_coalesce_without_blocking_on_link():
 
     assert not manager._reconcile_thread.is_alive()
     assert not manager._mic_demand
-    assert links[0] == ("mic:capture_FL", "clearvoice_ec_capture:input_FL", True)
-    assert ("mic:capture_FL", "clearvoice_ec_capture:input_FL", False) in links
+    assert links[0] == ("mic:capture_FL", "clearvoice_bf_capture:input_FL", True)
+    assert ("mic:capture_FL", "clearvoice_bf_capture:input_FL", False) in links
 
 
 def test_output_volume_lock_forces_unity_and_can_be_disabled():
@@ -1009,25 +1016,8 @@ def test_output_volume_lock_forces_unity_and_can_be_disabled():
         set_gain.assert_not_called()
 
 
-def test_echo_child_environment_ignores_parent_spa_path():
-    with patch.dict(
-        clearvoice.os.environ,
-        {"SPA_PLUGIN_DIR": "/contaminated", "PIPEWIRE_MODULE_DIR": "/modules"},
-        clear=False,
-    ):
-        aec_env = clearvoice.PipelineManager._echo_child_env(False)
-        bf_env = clearvoice.PipelineManager._echo_child_env(True)
-
-    assert aec_env["SPA_PLUGIN_DIR"] == str(clearvoice.SYSTEM_SPA_ROOT)
-    assert bf_env["SPA_PLUGIN_DIR"] == (
-        f"{clearvoice.PRIVATE_SPA_ROOT}:{clearvoice.SYSTEM_SPA_ROOT}"
-    )
-    assert aec_env["PIPEWIRE_MODULE_DIR"] == "/modules"
-    assert bf_env["PIPEWIRE_MODULE_DIR"] == "/modules"
-
-
 def test_private_plugins_prefer_a_user_build_over_the_system_package():
-    relative = "spa-0.2/aec/libspa-aec-webrtc.so"
+    relative = "ladspa/libclearvoice_ladspa.so"
     with tempfile.TemporaryDirectory() as user, tempfile.TemporaryDirectory() as system:
         with (
             patch.object(clearvoice, "USER_LIB_DIR", Path(user)),
@@ -1037,8 +1027,6 @@ def test_private_plugins_prefer_a_user_build_over_the_system_package():
             Path(user, relative).parent.mkdir(parents=True)
             Path(user, relative).write_bytes(b"")
             assert clearvoice._lib_path(relative) == Path(user, relative)
-    # The beamformer SPA root is the directory that holds aec/.
-    assert clearvoice.PRIVATE_SPA_ROOT == clearvoice.PRIVATE_AEC_PLUGIN.parents[1]
 
 
 def test_beamformer_source_preflight_requires_manager_visible_fl_fr_ports():
@@ -1054,13 +1042,15 @@ def test_beamformer_source_preflight_requires_manager_visible_fl_fr_ports():
 
 
 def test_beamformer_waits_for_pid_owned_delayed_mono_port():
-    client = _client(42)
-    node = _node("beamformed")
+    # The echo stage's filter-chain and echo-cancel modules are two clients of one process;
+    # the source belongs to the second.
+    clients = [_client(42, client_id=7), _client(42, client_id=8)]
+    node = _node("beamformed", client_id=8)
     with (
         patch.object(
             clearvoice,
             "pw_dump_objects",
-            side_effect=[[client, node], [client, node, _output_port(1, "MONO")]],
+            side_effect=[[*clients, node], [*clients, node, _output_port(1, "MONO")]],
         ) as dump,
         patch.object(clearvoice.time, "sleep"),
     ):
@@ -1099,30 +1089,6 @@ def test_beamformer_rejects_wrong_pid_stereo_or_multiple_ports():
         assert "exactly one MONO" in reason
 
 
-def test_beamformer_rejects_wrong_or_deleted_private_plugin_mapping():
-    with tempfile.TemporaryDirectory() as directory:
-        private_plugin = Path(directory) / "libspa-aec-webrtc.so"
-        wrong_plugin = Path(directory) / "wrong.so"
-        private_plugin.write_text("private")
-        wrong_plugin.write_text("wrong")
-
-        def map_line(plugin, deleted=False):
-            suffix = " (deleted)" if deleted else ""
-            return (
-                f"7f000000-7f001000 r-xp 00000000 00:00 {plugin.stat().st_ino} "
-                f"{plugin.resolve()}{suffix}\n"
-            )
-
-        with patch.object(Path, "read_text", return_value=map_line(private_plugin)):
-            assert clearvoice.pw_private_aec_plugin_loaded(42, private_plugin)
-        with patch.object(Path, "read_text", return_value=map_line(wrong_plugin)):
-            assert not clearvoice.pw_private_aec_plugin_loaded(42, private_plugin)
-        with patch.object(
-            Path, "read_text", return_value=map_line(private_plugin, deleted=True)
-        ):
-            assert not clearvoice.pw_private_aec_plugin_loaded(42, private_plugin)
-
-
 def test_beamforming_preflight_failure_fails_open_without_changing_preferences():
     config = _config()
     config["noise_cancellation"]["enabled"] = False
@@ -1135,7 +1101,7 @@ def test_beamforming_preflight_failure_fails_open_without_changing_preferences()
     with tempfile.TemporaryDirectory() as directory:
         missing_plugin = Path(directory) / "missing.so"
         with (
-            patch.object(clearvoice, "PRIVATE_AEC_PLUGIN", missing_plugin),
+            patch.object(clearvoice, "CLEARVOICE_LADSPA_PLUGIN", missing_plugin),
             patch.object(
                 clearvoice,
                 "pw_list_sources",
@@ -1158,7 +1124,7 @@ def test_beamforming_preflight_failure_fails_open_without_changing_preferences()
             ok, msg = manager.start()
 
     assert not ok
-    assert "Private beamformer plugin not found" in msg
+    assert "ClearVoice LADSPA plugin" in msg
     assert not manager.running
     assert config["enabled"]
     assert config["beamforming"]["enabled"]
@@ -1168,56 +1134,6 @@ def test_beamforming_preflight_failure_fails_open_without_changing_preferences()
     kill_all.assert_called_once()
     restore_defaults.assert_called_once()
     start_playback.assert_not_called()
-
-
-def test_beamforming_accepts_pipewire_point_releases_only_within_series():
-    config = _config()
-    config["noise_cancellation"]["enabled"] = False
-    config["speaker_enhancement"]["enabled"] = False
-    config["beamforming"]["enabled"] = True
-    config["source_device"] = "mic"
-    cases = {
-        ("1.6.9", "1.6.9"): True,
-        ("1.6.10", "1.6.12"): True,
-        ("1.7.0", "1.7.0"): False,
-        ("1.60.1", "1.60.1"): False,
-        ("1.6.9", "1.7.0"): False,
-        (None, None): False,
-    }
-    with tempfile.TemporaryDirectory() as directory:
-        plugin = Path(directory) / "libspa-aec-webrtc.so"
-        plugin.write_bytes(b"")
-        for versions, accepted in cases.items():
-            manager = clearvoice.PipelineManager(copy.deepcopy(config))
-            manager._started_once = True
-            with (
-                patch.object(clearvoice, "PRIVATE_AEC_PLUGIN", plugin),
-                patch.object(clearvoice, "pw_pipewire_versions", return_value=versions),
-                # Stop right after the version gate when it passes.
-                patch.object(clearvoice, "pw_source_has_separate_fl_fr", return_value=False),
-                patch.object(
-                    clearvoice,
-                    "pw_list_sources",
-                    return_value=[{"name": "mic", "id": 1, "description": "Mic"}],
-                ),
-                patch.object(clearvoice, "pw_get_configured_default_source", return_value=None),
-                patch.object(clearvoice, "pactl_list_sinks", return_value=[]),
-                patch.object(clearvoice, "pw_get_default_sink", return_value="sink"),
-                patch.object(
-                    clearvoice,
-                    "pw_get_sink_active_port",
-                    return_value="analog-output-speaker",
-                ),
-                patch.object(clearvoice, "wp_set_setting", return_value=True),
-                patch.object(clearvoice, "save_config"),
-                patch.object(manager, "_kill_all"),
-                patch.object(manager, "_restore_previous_defaults"),
-                patch.object(manager, "_start_playback_output"),
-            ):
-                ok, msg = manager.start()
-            assert not ok
-            expected = "separate FL and FR" if accepted else "requires PipeWire"
-            assert expected in msg, (versions, msg)
 
 
 def test_active_port_detection_handles_missing_and_malformed_data():
@@ -1430,6 +1346,23 @@ def _active_beamforming_manager():
     return manager
 
 
+def test_echo_stage_links_mic_through_beamformer_then_aec3():
+    manager = _active_beamforming_manager()
+    manager.config["echo_cancellation"]["enabled"] = True
+    assert manager._aec_link_pairs() == [
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL"),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR"),
+        ("clearvoice_bf_out:output_MONO", "clearvoice_ec_capture:input_MONO"),
+        ("alsa_output.physical:monitor_FL", "clearvoice_ec_sink:input_FL"),
+        ("alsa_output.physical:monitor_FR", "clearvoice_ec_sink:input_FR"),
+    ]
+    manager.config["beamforming"]["enabled"] = False
+    assert manager._aec_link_pairs()[:2] == [
+        ("mic:capture_FL", "clearvoice_ec_capture:input_FL"),
+        ("mic:capture_FR", "clearvoice_ec_capture:input_FR"),
+    ]
+
+
 def test_aec_link_reconciler_retries_failure_and_repairs_later_loss():
     manager = _active_beamforming_manager()
     graph = _managed_link_graph()
@@ -1451,12 +1384,12 @@ def test_aec_link_reconciler_retries_failure_and_repairs_later_loss():
 
     calls = [call.args for call in link.call_args_list]
     assert calls == [
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", True),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", True),
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", False),
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", True),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", True),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", True),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", True),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", True),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", False),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", True),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", True),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", True),
     ]
 
 
@@ -1588,9 +1521,9 @@ def test_failed_standby_disconnect_is_retried_after_a_delay():
     request.assert_not_called()
     timeout.assert_called_once()  # the retry succeeded, so nothing more is scheduled
     assert [call.args + (call.kwargs["connect"],) for call in link.call_args_list] == [
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", False),
-        ("mic:capture_FR", "clearvoice_ec_capture:input_FR", False),
-        ("mic:capture_FL", "clearvoice_ec_capture:input_FL", False),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", False),
+        ("mic:capture_FR", "clearvoice_bf_capture:input_FR", False),
+        ("mic:capture_FL", "clearvoice_bf_capture:input_FL", False),
     ]
 
 
@@ -1890,8 +1823,8 @@ def test_generated_configs_have_clearvoice_identity_and_restore_settings():
     plain_filter_conf = clearvoice._pw_conf_filter_chain(
         "/tmp/deepfilter.so", studio_voice=False
     )
-    echo_conf = clearvoice._pw_conf_echo_cancel(monitor_mode=True)
-    intermediate_echo_conf = clearvoice._pw_conf_echo_cancel(is_intermediate=True)
+    echo_conf = clearvoice._pw_conf_echo_stage(aec=True)
+    intermediate_echo_conf = clearvoice._pw_conf_echo_stage(aec=True, is_intermediate=True)
 
     speaker_conf = _framework_profile().chain
     for conf in (filter_conf, echo_conf, intermediate_echo_conf):

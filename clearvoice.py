@@ -2,7 +2,7 @@
 """ClearVoice — PipeWire noise cancellation, beamforming & AEC system tray tool.
 
 Creates a virtual microphone with DeepFilterNet noise cancellation,
-WebRTC-based beamforming, and acoustic echo cancellation via PipeWire.
+native WebRTC beamforming, and WebRTC AEC3 echo cancellation via PipeWire.
 """
 
 import atexit
@@ -67,10 +67,6 @@ def _lib_path(relative: str) -> Path:
     return user if user.is_file() else SYSTEM_LIB_DIR / relative
 
 
-PRIVATE_AEC_PLUGIN = _lib_path("spa-0.2/aec/libspa-aec-webrtc.so")
-PRIVATE_SPA_ROOT = PRIVATE_AEC_PLUGIN.parents[1]
-SYSTEM_SPA_ROOT = Path("/usr/lib/spa-0.2")
-REQUIRED_PIPEWIRE_SERIES = "1.6"
 DEEPFILTER_RT_PRIORITY = 10
 
 # PipeWire node names
@@ -85,6 +81,7 @@ DEEPFILTER_LABEL_MONO = "deep_filter_mono"
 DEEPFILTER_LABEL_STEREO = "deep_filter_stereo"
 CLEARVOICE_LADSPA_PLUGIN = _lib_path("ladspa/libclearvoice_ladspa.so")
 VOICE_DYNAMICS_LABEL = "clearvoice_voice_dynamics"
+BEAMFORMER_LABEL = "clearvoice_beamformer"
 # Noise models in tray order: (config id, display name, ClearVoice LADSPA label or None
 # for the stock plugin, family). Family "dfn" models take the DeepFilterNet controls.
 # Adding a backend is one row here plus its descriptor in plugin/src/ladspa.rs.
@@ -123,8 +120,8 @@ MONITOR_RESTART_SECONDS = 2
 # A failed link reconcile retries after 2, 4, 8, 16 and 32 s, then waits for the next event.
 RECONCILE_RETRY_SECONDS = 2
 RECONCILE_RETRY_LIMIT = 5
-# Echo-cancel inputs: linked only while an external client consumes the virtual mic.
-AEC_INPUT_NODES = frozenset({"clearvoice_ec_capture", "clearvoice_ec_sink"})
+# Echo-stage inputs: linked only while an external client consumes the virtual mic.
+AEC_INPUT_NODES = frozenset({"clearvoice_bf_capture", "clearvoice_ec_capture", "clearvoice_ec_sink"})
 
 # Icons (3 states)
 ICON_ACTIVE = "audio-input-microphone-high"  # full bars — processing audio
@@ -431,59 +428,6 @@ def pw_source_has_separate_fl_fr(source_name: str) -> bool:
     return "FL" in channels and "FR" in channels
 
 
-def pw_pipewire_versions() -> tuple[str | None, str | None]:
-    """Return PipeWire's compiled and linked libpipewire versions."""
-    try:
-        result = subprocess.run(
-            ["pipewire", "--version"], capture_output=True, text=True, timeout=3
-        )
-        if result.returncode != 0:
-            return None, None
-        compiled = re.search(
-            r"^Compiled with libpipewire\s+(\S+)$", result.stdout, re.MULTILINE
-        )
-        linked = re.search(
-            r"^Linked with libpipewire\s+(\S+)$", result.stdout, re.MULTILINE
-        )
-        return (
-            compiled.group(1) if compiled else None,
-            linked.group(1) if linked else None,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None, None
-
-
-def mic_geometry(spacing_mm: int) -> str:
-    """Two mics *spacing_mm* apart on the x axis, in the WebRTC backend's format (meters)."""
-    half = spacing_mm / 2000
-    return json.dumps([[-half, 0.0, 0.0], [half, 0.0, 0.0]], separators=(",", ":"))
-
-
-def _private_aec_plugin_path() -> Path | None:
-    """Return the private AEC plugin's exact real path when it exists."""
-    try:
-        plugin = PRIVATE_AEC_PLUGIN.resolve(strict=True)
-    except OSError:
-        return None
-    return plugin if plugin.is_file() else None
-
-
-def pw_private_aec_plugin_loaded(pid: int, plugin: Path) -> bool:
-    """Verify that *pid* mapped the expected private AEC plugin without deletion."""
-    try:
-        plugin = plugin.resolve(strict=True)
-        inode = str(plugin.stat().st_ino)
-        for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
-            if "(deleted)" in line:
-                continue
-            fields = line.split(maxsplit=5)
-            if len(fields) == 6 and fields[4] == inode and fields[5] == str(plugin):
-                return True
-    except OSError:
-        pass
-    return False
-
-
 def pw_wait_for_beamformed_source(
     node_name: str, pid: int, timeout: float = 6.0
 ) -> tuple[bool, str]:
@@ -495,13 +439,14 @@ def pw_wait_for_beamformed_source(
         if objects is None:
             time.sleep(0.05)
             continue
-        clients = [
-            obj
+        # Each module of the echo-stage process (filter-chain, echo-cancel) is its own client.
+        client_ids = {
+            str(obj["id"])
             for obj in objects
             if obj.get("type") == "PipeWire:Interface:Client"
             and str(obj.get("info", {}).get("props", {}).get("application.process.id"))
             == str(pid)
-        ]
+        }
         nodes = [
             obj
             for obj in objects
@@ -513,12 +458,12 @@ def pw_wait_for_beamformed_source(
             return False, "beamformer source name is ambiguous"
         if nodes:
             props = nodes[0].get("info", {}).get("props", {})
-            if len(clients) != 1:
+            if not client_ids:
                 reason = "beamformer process client did not appear"
                 time.sleep(0.05)
                 continue
-            if str(props.get("client.id")) != str(clients[0]["id"]):
-                return False, "beamformer source is not owned by its echo-cancel process"
+            if str(props.get("client.id")) not in client_ids:
+                return False, "beamformer source is not owned by its echo-stage process"
             ports = _pw_output_ports(objects, nodes[0]["id"])
             if len(ports) == 1 and ports[0].get("audio.channel") == "MONO":
                 return True, ""
@@ -1773,47 +1718,118 @@ def _speaker_chain_conf(profile: SpeakerProfile, physical_sink: str, checked: di
     )
 
 
-def _pw_conf_echo_cancel(
+def _pw_conf_echo_stage(
     target_source: str | None = None,
-    monitor_mode: bool = False,
-    beamforming: bool = False,
+    aec: bool = False,
+    beamformer_plugin: str | None = None,
     mic_spacing_mm: int = MIC_SPACING_DEFAULT_MM,
     source_name: str = EC_SOURCE_NAME,
     source_desc: str = EC_SOURCE_DESC,
     is_intermediate: bool = False,
 ) -> str:
-    """Build a PipeWire config that loads the echo-cancel module."""
-    target_line = ""
-    if target_source:
-        target_line = f'target.object = "{target_source}"'
+    """Build the echo stage: the native beamformer and/or WebRTC AEC3.
 
-    aec_parts = [
-        "webrtc.noise_suppression=false",
-        "webrtc.high_pass_filter=false",
-        "webrtc.gain_control=false",
-        "webrtc.voice_detection=false",
-        "webrtc.transient_suppression=false",
-    ]
-    capture_props = ""
-    if beamforming:
-        aec_parts.extend(
-            [
-                "webrtc.beamforming=true",
-                f"webrtc.mic-geometry={mic_geometry(mic_spacing_mm)}",
-                "webrtc.target-direction=[1.5707963,0,1]",
-            ]
+    *beamformer_plugin* (the ClearVoice LADSPA plugin) adds the beamformer, which turns the
+    mic's FL/FR into mono. *aec* adds PipeWire's echo-cancel module with its stock WebRTC
+    (AEC3) plugin, after the beamformer or on the mic. The last stage owns the output source.
+    """
+    target_line = f'target.object = "{target_source}"' if target_source else ""
+    restore_props = "state.restore-props = false" if not is_intermediate else ""
+    source_props = (
+        f'                node.name        = "{source_name}"\n'
+        f'                node.description = "{source_desc}"\n'
+        "                media.class      = Audio/Source\n"
+        f"                {'priority.session = 0' if is_intermediate else ''}\n"
+        f"                {restore_props}\n"
+    )
+    mono = "                audio.position = [ MONO ]\n"
+
+    modules = ""
+    if beamformer_plugin:
+        bf_output = (
+            '                node.name = "clearvoice_bf_out"\n'
+            "                node.autoconnect = false\n"
+            if aec
+            else source_props
         )
-        capture_props = (
-            "                audio.rate = 48000\n"
+        modules += (
+            "    { name = libpipewire-module-filter-chain\n"
+            "        args = {\n"
+            '            node.description = "ClearVoice Beamformer"\n'
+            '            media.name       = "ClearVoice Beamformer"\n'
+            "            # The plugin's rate: the WebRTC beamformer port runs at 48 kHz only.\n"
+            "            audio.rate       = 48000\n"
+            "            filter.graph = {\n"
+            "                nodes = [\n"
+            "                    {\n"
+            "                        type   = ladspa\n"
+            "                        name   = beamformer\n"
+            f"                        plugin = {beamformer_plugin}\n"
+            f"                        label  = {BEAMFORMER_LABEL}\n"
+            f'                        control = {{ "Mic spacing (mm)" = {mic_spacing_mm} }}\n'
+            "                    }\n"
+            "                ]\n"
+            '                inputs  = [ "beamformer:In FL" "beamformer:In FR" ]\n'
+            '                outputs = [ "beamformer:Out" ]\n'
+            "            }\n"
+            "            capture.props = {\n"
+            '                node.name = "clearvoice_bf_capture"\n'
+            "                node.autoconnect = false\n"
+            "                node.passive = true\n"
+            f"                {target_line}\n"
             "                audio.channels = 2\n"
             "                audio.position = [ FL FR ]\n"
             "                stream.dont-remix = true\n"
+            "            }\n"
+            "            playback.props = {\n"
+            f"{bf_output}"
+            "                audio.channels = 1\n"
+            f"{mono}"
+            "            }\n"
+            "        }\n"
+            "    }\n"
         )
-    aec_args = " ".join(aec_parts)
-    restore_props = "state.restore-props = false" if not is_intermediate else ""
+    if aec:
+        aec_args = " ".join(
+            [
+                "webrtc.noise_suppression=false",
+                "webrtc.high_pass_filter=false",
+                "webrtc.gain_control=false",
+                "webrtc.voice_detection=false",
+                "webrtc.transient_suppression=false",
+            ]
+        )
+        after_beamformer = beamformer_plugin is not None
+        modules += (
+            "    { name = libpipewire-module-echo-cancel\n"
+            "        args = {\n"
+            "            monitor.mode = true\n"
+            "            library.name = aec/libspa-aec-webrtc\n"
+            f'            aec.args     = "{aec_args}"\n'
+            "            capture.props = {\n"
+            '                node.name = "clearvoice_ec_capture"\n'
+            "                node.autoconnect = false\n"
+            f"{mono if after_beamformer else ''}"
+            f"                {'' if after_beamformer else target_line}\n"
+            "            }\n"
+            "            source.props = {\n"
+            f"{source_props}"
+            f"{mono if after_beamformer else ''}"
+            "            }\n"
+            "            sink.props = {\n"
+            '                node.name = "clearvoice_ec_sink"\n'
+            "                node.autoconnect = false\n"
+            "            }\n"
+            "            playback.props = {\n"
+            '                node.name    = "clearvoice_ec_playback"\n'
+            "                node.passive = true\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+        )
 
     return (
-        "# ClearVoice echo-cancel (auto-generated)\n"
+        "# ClearVoice echo stage (auto-generated)\n"
         "context.properties = {\n"
         "    log.level = 1\n"
         "    cpu.zero.denormals = true\n"
@@ -1837,34 +1853,7 @@ def _pw_conf_echo_cancel(
         "    { name = libpipewire-module-protocol-native }\n"
         "    { name = libpipewire-module-client-node }\n"
         "    { name = libpipewire-module-adapter }\n"
-        "    { name = libpipewire-module-echo-cancel\n"
-        "        args = {\n"
-        f"            monitor.mode = {'true' if monitor_mode else 'false'}\n"
-        "            library.name = aec/libspa-aec-webrtc\n"
-        f'            aec.args     = "{aec_args}"\n'
-        "            capture.props = {\n"
-        '                node.name = "clearvoice_ec_capture"\n'
-        "                node.autoconnect = false\n"
-        f"                {target_line}\n"
-        f"{capture_props}"
-        "            }\n"
-        "            source.props = {\n"
-        f'                node.name        = "{source_name}"\n'
-        f'                node.description = "{source_desc}"\n'
-        "                media.class      = Audio/Source\n"
-        f"                {'priority.session = 0' if is_intermediate else ''}\n"
-        f"                {restore_props}\n"
-        "            }\n"
-        "            sink.props = {\n"
-        '                node.name = "clearvoice_ec_sink"\n'
-        "                node.autoconnect = false\n"
-        "            }\n"
-        "            playback.props = {\n"
-        '                node.name    = "clearvoice_ec_playback"\n'
-        "                node.passive = true\n"
-        "            }\n"
-        "        }\n"
-        "    }\n"
+        f"{modules}"
         "]\n"
     )
 
@@ -1890,7 +1879,7 @@ class PipelineManager:
     """Manages the ClearVoice audio processing pipeline.
 
     Spawns up to three PipeWire client processes:
-      1. echo-cancel   (beamforming / AEC)   → optional intermediate source
+      1. echo stage    (beamformer / AEC3)   → optional intermediate source
       2. filter-chain   (DeepFilterNet)       → virtual mic
       3. speaker-chain  (FIR / dynamics)     → virtual sink for speakers
     """
@@ -2414,15 +2403,6 @@ class PipelineManager:
         self._stop_failed_speaker_chain()
         self._set_physical_playback(physical_sink, self.config["speaker_gain_percent"])
 
-    @staticmethod
-    def _echo_child_env(beamforming: bool) -> dict[str, str]:
-        """Select the SPA tree deterministically without changing module lookup."""
-        env = os.environ.copy()
-        env["SPA_PLUGIN_DIR"] = (
-            f"{PRIVATE_SPA_ROOT}:{SYSTEM_SPA_ROOT}" if beamforming else str(SYSTEM_SPA_ROOT)
-        )
-        return env
-
     def set_lock_base_mic_audio(self, locked: bool) -> bool:
         self.config["lock_base_mic_audio"] = bool(locked)
         if self._running:
@@ -2567,10 +2547,13 @@ class PipelineManager:
         if not self.ec_needed or not self._base_mic_node:
             return []
         source = self._base_mic_node
+        first = "clearvoice_bf_capture" if self.bf_enabled else "clearvoice_ec_capture"
         pairs = [
-            (f"{source}:capture_FL", "clearvoice_ec_capture:input_FL"),
-            (f"{source}:capture_FR", "clearvoice_ec_capture:input_FR"),
+            (f"{source}:capture_FL", f"{first}:input_FL"),
+            (f"{source}:capture_FR", f"{first}:input_FR"),
         ]
+        if self.bf_enabled and self.aec_enabled:
+            pairs.append(("clearvoice_bf_out:output_MONO", "clearvoice_ec_capture:input_MONO"))
         if self.aec_enabled:
             # The speaker chain's own monitor carries its unprocessed input; the
             # physical sink's monitor carries what the speakers actually play.
@@ -2964,7 +2947,6 @@ class PipelineManager:
 
         needs_mic = self.nc_enabled or self.ec_needed
         source = None
-        private_aec_plugin = None
 
         if needs_mic:
             stock_plugin_path = find_ladspa_plugin(DEEPFILTER_SO)
@@ -2977,19 +2959,10 @@ class PipelineManager:
                 log.info("No microphone available; mic processing waits until one appears")
 
         if source and self.bf_enabled:
-            private_aec_plugin = _private_aec_plugin_path()
-            if private_aec_plugin is None:
+            if not CLEARVOICE_LADSPA_PLUGIN.is_file():
                 return self._fail_start(
-                    f"Private beamformer plugin not found: {PRIVATE_AEC_PLUGIN}"
-                )
-            compiled, linked = pw_pipewire_versions()
-            # Point releases keep the SPA AEC interface; rebuild per major.minor series.
-            series = {".".join((v or "").split(".")[:2]) for v in (compiled, linked)}
-            if series != {REQUIRED_PIPEWIRE_SERIES}:
-                return self._fail_start(
-                    "Beamforming requires PipeWire compiled and linked with "
-                    f"{REQUIRED_PIPEWIRE_SERIES}.x (got {compiled or 'unknown'}/"
-                    f"{linked or 'unknown'})"
+                    "Beamforming needs the ClearVoice LADSPA plugin, not found at "
+                    f"{CLEARVOICE_LADSPA_PLUGIN}; run ./build-plugin.sh"
                 )
             if not pw_source_has_separate_fl_fr(source):
                 return self._fail_start(
@@ -3030,20 +3003,20 @@ class PipelineManager:
         final_node = VIRTUAL_MIC_NAME
 
         try:
-            # ── Stage 1: Echo-cancel (beamforming / AEC) ──
+            # ── Stage 1: echo stage (beamformer / AEC3) ──
             if source and self.ec_needed:
                 if self.nc_enabled:
                     ec_out_name = EC_SOURCE_NAME
                     ec_out_desc = EC_SOURCE_DESC
                 else:
-                    # Echo-cancel IS the final stage
+                    # The echo stage IS the final stage
                     ec_out_name = VIRTUAL_MIC_NAME
                     ec_out_desc = VIRTUAL_MIC_DESC
 
-                conf = _pw_conf_echo_cancel(
+                conf = _pw_conf_echo_stage(
                     target_source=source,
-                    monitor_mode=self.aec_enabled,
-                    beamforming=self.bf_enabled,
+                    aec=self.aec_enabled,
+                    beamformer_plugin=str(CLEARVOICE_LADSPA_PLUGIN) if self.bf_enabled else None,
                     mic_spacing_mm=self.config["beamforming"]["mic_spacing_mm"],
                     source_name=ec_out_name,
                     source_desc=ec_out_desc,
@@ -3052,10 +3025,10 @@ class PipelineManager:
                 conf_path = RUNTIME_DIR / "echo-cancel.conf"
                 conf_path.write_text(conf)
 
-                log.info("Spawning echo-cancel process")
+                log.info("Spawning echo stage process")
                 with open(RUNTIME_DIR / "echo-cancel.log", "a") as ec_log:
                     ec_log.write(
-                        "\n--- echo-cancel start "
+                        "\n--- echo stage start "
                         f"{time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
                     )
                     ec_log.flush()
@@ -3063,7 +3036,6 @@ class PipelineManager:
                         ["pipewire", "-c", str(conf_path)],
                         stdout=subprocess.DEVNULL,
                         stderr=ec_log,
-                        env=self._echo_child_env(self.bf_enabled),
                     )
                 if self._ec_proc is None:
                     return self._fail_start("Pipeline shutdown requested")
@@ -3075,18 +3047,15 @@ class PipelineManager:
                         ec_out_name, self._ec_proc.pid, timeout=6.0
                     )
                     if not beamformer_ready:
-                        return self._fail_start(f"Beamformer verification failed: {reason}")
-                    if not pw_private_aec_plugin_loaded(
-                        self._ec_proc.pid, private_aec_plugin
-                    ):
+                        stderr = self._read_recent_log("echo-cancel")
                         return self._fail_start(
-                            "Beamformer verification failed: private AEC plugin is not mapped"
+                            f"Beamformer verification failed: {reason}; {stderr}"
                         )
                 elif not pw_wait_for_node(ec_out_name, timeout=6.0):
                     stderr = self._read_recent_log("echo-cancel")
                     return self._fail_start(f"Echo-cancel failed to start: {stderr}")
 
-                log.info("Echo-cancel ready: %s", ec_out_name)
+                log.info("Echo stage ready: %s", ec_out_name)
                 final_node = ec_out_name
 
             # ── Stage 2: Filter-chain (DeepFilterNet) ──
