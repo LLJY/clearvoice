@@ -208,6 +208,155 @@ struct Ready {
     delay: usize,
 }
 
+static SILENCE: [f32; FRAME_SAMPLES] = [0.0; FRAME_SAMPLES];
+
+/// Linear crossfade between dry (0.0) and wet (1.0) over `FADE_SAMPLES`.
+#[derive(Clone, Copy)]
+struct Ramp {
+    mix: f32,
+    from: f32,
+    target: f32,
+    position: usize,
+}
+
+impl Ramp {
+    const DRY: Self = Self {
+        mix: 0.0,
+        from: 0.0,
+        target: 0.0,
+        position: FADE_SAMPLES,
+    };
+
+    fn start(&mut self, target: f32) {
+        if self.target != target || self.position >= FADE_SAMPLES {
+            self.from = self.mix;
+            self.target = target;
+            self.position = 0;
+        }
+    }
+
+    fn advance(&mut self) {
+        if self.position < FADE_SAMPLES {
+            let fraction = self.position as f32 / (FADE_SAMPLES - 1) as f32;
+            self.mix = self.from + (self.target - self.from) * fraction;
+            self.position += 1;
+        } else {
+            self.mix = self.target;
+        }
+    }
+
+    /// The per-sample ramp control: fade in when the wet path is wanted, fade out when it is
+    /// not and the tail check has not already done so.
+    fn follow(&mut self, desired: bool, tail_dry: bool) {
+        if desired && self.target != 1.0 {
+            self.start(1.0);
+        } else if !desired && !tail_dry {
+            self.start(0.0);
+        }
+    }
+
+    /// `follow` + `advance` keep `mix` at `target`: the ramp has run out, or it never moves
+    /// because it starts where it ends (frame transitions restart one every frame). The one
+    /// exception to "keep" is a dry ramp the tail check does not cover: `follow` restarts a
+    /// 0 -> 0 ramp whenever the last one ran out, and `mix` stays 0 because a finished ramp to 0
+    /// ends exactly at 0.
+    fn is_steady(&self, desired: bool, tail_dry: bool) -> bool {
+        (self.position >= FADE_SAMPLES || self.from == self.target)
+            && if desired {
+                self.target == 1.0
+            } else {
+                tail_dry || self.target == 0.0
+            }
+    }
+
+    /// The state `follow` + `advance` leave after `count >= 1` samples of a steady ramp.
+    fn hold(&mut self, count: usize, desired: bool, tail_dry: bool) {
+        let until_run_out = FADE_SAMPLES.saturating_sub(self.position);
+        if !desired && !tail_dry && count > until_run_out {
+            self.from = self.mix;
+            self.position = (count - until_run_out - 1) % FADE_SAMPLES + 1;
+        } else {
+            self.position = (self.position + count).min(FADE_SAMPLES);
+        }
+        self.mix = self.target;
+    }
+}
+
+/// What stays constant over a run of samples between two frame-level events.
+struct Run<'a> {
+    frame_wet: bool,
+    /// The wet path is wanted: the frame is wet and neither bypass, a forced-dry block, the
+    /// tail check nor a dead worker rules it out.
+    desired: bool,
+    tail_dry: bool,
+    /// Concealment is counted only while neither bypassed nor dead.
+    counted: bool,
+    /// The current frame's samples for this run.
+    wet: &'a [f32],
+    /// The aligned dry samples for this run.
+    dry: &'a [f32],
+}
+
+fn mark_concealed(concealed: &mut bool, counters: &Counters) {
+    if !*concealed {
+        *concealed = true;
+        counters.concealed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Ramp and mix for `out.len()` samples: sample by sample while the ramp moves, then in bulk
+/// once it has settled.
+fn render(
+    ramp: &mut Ramp,
+    concealed: &mut bool,
+    counters: &Counters,
+    run: &Run<'_>,
+    out: &mut [f32],
+) {
+    let mut index = 0;
+    while index < out.len() && !ramp.is_steady(run.desired, run.tail_dry) {
+        ramp.follow(run.desired, run.tail_dry);
+        ramp.advance();
+        let mix = ramp.mix;
+        let dry = run.dry[index];
+        out[index] = if run.frame_wet && mix > 0.0 {
+            if mix < 1.0 && run.counted {
+                mark_concealed(concealed, counters);
+            }
+            let wet = run.wet[index];
+            let wet = if wet.is_finite() { wet } else { 0.0 };
+            wet * mix + dry * (1.0 - mix)
+        } else {
+            if run.counted {
+                mark_concealed(concealed, counters);
+            }
+            dry
+        };
+        index += 1;
+    }
+    if index == out.len() {
+        return;
+    }
+    ramp.hold(out.len() - index, run.desired, run.tail_dry);
+    let mix = ramp.mix;
+    let (wet, dry, out) = (&run.wet[index..], &run.dry[index..], &mut out[index..]);
+    if run.frame_wet && mix > 0.0 {
+        if mix < 1.0 && run.counted {
+            mark_concealed(concealed, counters);
+        }
+        let dry_gain = 1.0 - mix;
+        for ((out, &wet), &dry) in out.iter_mut().zip(wet).zip(dry) {
+            let wet = if wet.is_finite() { wet } else { 0.0 };
+            *out = wet * mix + dry * dry_gain;
+        }
+    } else {
+        if run.counted {
+            mark_concealed(concealed, counters);
+        }
+        out.copy_from_slice(dry);
+    }
+}
+
 /// Fixed-timeline mono engine. Frame k contains input samples `[k*h, (k+1)*h)`;
 /// its backend output is rendered at `[k*h + L-D, (k+1)*h + L-D)`.
 pub struct Engine {
@@ -227,10 +376,7 @@ pub struct Engine {
     current: Option<Frame>,
     next: Option<Frame>,
     render_frame: Option<u64>,
-    mix: f32,
-    ramp_from: f32,
-    ramp_target: f32,
-    ramp_position: usize,
+    ramp: Ramp,
     tail_dry: bool,
     block_force_dry: bool,
     frame_wet: bool,
@@ -313,10 +459,7 @@ impl Engine {
             current: None,
             next: None,
             render_frame: None,
-            mix: 0.0,
-            ramp_from: 0.0,
-            ramp_target: 0.0,
-            ramp_position: FADE_SAMPLES,
+            ramp: Ramp::DRY,
             tail_dry: false,
             block_force_dry: false,
             frame_wet: false,
@@ -356,10 +499,7 @@ impl Engine {
         self.current = None;
         self.next = None;
         self.render_frame = None;
-        self.mix = 0.0;
-        self.ramp_from = 0.0;
-        self.ramp_target = 0.0;
-        self.ramp_position = FADE_SAMPLES;
+        self.ramp = Ramp::DRY;
         self.tail_dry = false;
         self.block_force_dry = false;
         self.frame_wet = false;
@@ -395,6 +535,12 @@ impl Engine {
     }
 
     /// Run one complete LADSPA callback. Input and output may alias.
+    ///
+    /// What a sample renders as can only change at a few points: a new output frame, the tail
+    /// check at `hop - FADE_SAMPLES`, the start of the callback (controls, the worker's output
+    /// ring) and the sample that completes a staging frame. The callback is processed in runs
+    /// between those points; per sample only the dry ring, the staging writes, the ramp and the
+    /// mix are touched.
     pub(crate) unsafe fn run_raw(&mut self, input: *const f32, output: *mut f32, count: usize) {
         let slack = self.worker_slack();
         self.block_force_dry = self.latency.is_some() && count > slack;
@@ -404,18 +550,134 @@ impl Engine {
                 .oversized_blocks
                 .fetch_add(1, Ordering::Relaxed);
         }
-        for index in 0..count {
-            let sample = if input.is_null() {
-                0.0
-            } else {
-                // SAFETY: the LADSPA host provides `count` readable samples when non-null.
-                unsafe { input.add(index).read() }
-            };
-            let result = self.process_sample_inner(sample);
-            if !output.is_null() {
-                // SAFETY: the LADSPA host provides `count` writable samples when non-null.
-                unsafe { output.add(index).write(result) };
+        // Only `activate`, which needs `&mut self`, writes the epoch.
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let hop = self.hop;
+        let tail_offset = hop.saturating_sub(FADE_SAMPLES);
+        // (latency, first rendered sample)
+        let timeline = self
+            .latency
+            .map(|latency| (latency as u64, latency.saturating_sub(self.delay) as u64));
+        // Output frame and offset of the next sample once rendering has started.
+        let mut position: Option<(u64, usize)> = None;
+        // (bypass, dead) as of the last frame-level event of this callback.
+        let mut controls: Option<(bool, bool)> = None;
+        let mut done = 0;
+        while done < count {
+            let now = self.sample_index;
+            let fill = self.staging_fill;
+            let write_at = (now % DRY_CAPACITY as u64) as usize;
+            // The sample that completes the staging frame runs alone: its push precedes that
+            // sample's frame-level work.
+            let mut n = (count - done)
+                .min(if fill + 1 >= hop { 1 } else { hop - 1 - fill })
+                .min(DRY_CAPACITY - write_at);
+            // (frame, offset, dry ring slot of the sample played now) once rendering.
+            let mut rendering = None;
+            if let Some((latency, base)) = timeline {
+                if now < base {
+                    // Latency never exceeds MAX_LATENCY.
+                    n = n.min((base - now) as usize);
+                } else {
+                    let (frame, offset) = *position.get_or_insert_with(|| {
+                        let relative = now - base;
+                        (relative / hop as u64, (relative % hop as u64) as usize)
+                    });
+                    n = n.min(hop - offset);
+                    if offset < tail_offset {
+                        n = n.min(tail_offset - offset);
+                    }
+                    let dry_at = if now < latency {
+                        n = n.min((latency - now) as usize);
+                        None
+                    } else {
+                        let at = ((now - latency) % DRY_CAPACITY as u64) as usize;
+                        n = n.min(DRY_CAPACITY - at);
+                        Some(at)
+                    };
+                    rendering = Some((frame, offset, dry_at));
+                }
             }
+
+            let staged = &mut self.staging.samples[fill..fill + n];
+            let ring = &mut self.dry[write_at..write_at + n];
+            if input.is_null() {
+                staged.fill(0.0);
+                ring.fill(0.0);
+            } else {
+                for (index, (stage, slot)) in staged.iter_mut().zip(ring.iter_mut()).enumerate() {
+                    // SAFETY: the LADSPA host provides `count` readable samples when non-null.
+                    let sample = unsafe { input.add(done + index).read() };
+                    let sample = if sample.is_finite() { sample } else { 0.0 };
+                    *stage = sample;
+                    *slot = sample;
+                }
+            }
+            self.staging_fill += n;
+            if self.staging_fill == hop {
+                self.submit_staged(epoch);
+            }
+
+            let mut sink;
+            let out: &mut [f32] = if output.is_null() {
+                sink = [0.0f32; FRAME_SAMPLES];
+                &mut sink[..n]
+            } else {
+                // SAFETY: the LADSPA host provides `count` writable samples when non-null, and
+                // this run's input has been read above.
+                unsafe { std::slice::from_raw_parts_mut(output.add(done), n) }
+            };
+            match rendering {
+                // No latency yet, or before the first rendered frame: the aligned dry is silence.
+                None => out.fill(0.0),
+                Some((frame, offset, dry_at)) => {
+                    let new_frame = self.render_frame != Some(frame);
+                    let at_tail = offset == tail_offset;
+                    let (bypass, dead) = match controls {
+                        Some(seen) if !new_frame && !at_tail => seen,
+                        _ => {
+                            let seen = self.frame_events(epoch, frame, new_frame, at_tail);
+                            controls = Some(seen);
+                            seen
+                        }
+                    };
+                    // Bypass and worker death ramp out over wet samples already in hand: a ramp
+                    // started after hop - F continues into the next frame, which the tail check
+                    // at hop - F guaranteed was in hand. Frames published before a death are valid.
+                    let run = Run {
+                        frame_wet: self.frame_wet,
+                        desired: self.frame_wet
+                            && !bypass
+                            && !self.block_force_dry
+                            && !self.tail_dry
+                            && !dead,
+                        tail_dry: self.tail_dry,
+                        counted: !bypass && !dead,
+                        wet: match &self.current {
+                            Some(current) => &current.samples[offset..offset + n],
+                            None => &SILENCE[..n],
+                        },
+                        dry: match dry_at {
+                            Some(at) => &self.dry[at..at + n],
+                            None => &SILENCE[..n],
+                        },
+                    };
+                    render(
+                        &mut self.ramp,
+                        &mut self.frame_concealed,
+                        &self.shared.counters,
+                        &run,
+                        out,
+                    );
+                    position = Some(if offset + n == hop {
+                        (frame.wrapping_add(1), 0)
+                    } else {
+                        (frame, offset + n)
+                    });
+                }
+            }
+            self.sample_index = now.wrapping_add(n as u64);
+            done += n;
         }
         self.block_force_dry = false;
     }
@@ -426,133 +688,75 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    fn process_sample_inner(&mut self, input: f32) -> f32 {
-        let sample = if input.is_finite() { input } else { 0.0 };
-        let now = self.sample_index;
-        if let Some(slot) = self.dry.get_mut((now % DRY_CAPACITY as u64) as usize) {
-            *slot = sample;
-        }
-        let dry = self
-            .latency
-            .and_then(|latency| {
-                (now >= latency as u64)
-                    .then(|| {
-                        self.dry
-                            .get(((now - latency as u64) % DRY_CAPACITY as u64) as usize)
-                    })
-                    .flatten()
-                    .copied()
-            })
-            .unwrap_or(0.0);
-
-        let epoch = self.shared.epoch.load(Ordering::Acquire);
-        if let Some(slot) = self.staging.samples.get_mut(self.staging_fill) {
-            *slot = sample;
-        }
-        self.staging_fill += 1;
-        if self.staging_fill == self.hop {
-            self.staging.epoch = epoch;
-            self.staging.index = self.input_frame;
-            self.staging_fill = 0;
-            self.input_frame = self.input_frame.wrapping_add(1);
-            let staged =
-                std::mem::replace(&mut self.staging, Frame::empty(epoch, self.input_frame));
-            #[cfg(test)]
-            let forced_drop = std::mem::take(&mut self.drop_next_input);
-            #[cfg(not(test))]
-            let forced_drop = false;
-            #[cfg(test)]
-            let submitted = (staged.epoch, staged.index);
-            if forced_drop || self.input.push(staged).is_err() {
-                self.shared
-                    .counters
-                    .input_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-            } else {
-                #[cfg(test)]
-                {
-                    self.last_submitted = Some(submitted);
-                }
-                self.worker_thread.unpark();
-            }
-        }
-
-        let output = if let Some(latency) = self.latency {
-            let base = latency.saturating_sub(self.delay) as u64;
-            if now >= base {
-                let relative = now - base;
-                let frame = relative / self.hop as u64;
-                let offset = (relative % self.hop as u64) as usize;
-                self.shared.needed_frame.store(frame, Ordering::Release);
-                let new_frame = self.render_frame != Some(frame);
-                self.prepare_output_frame(epoch, frame);
-                let bypass = self.shared.bypass.load(Ordering::Acquire);
-                if new_frame {
-                    self.frame_wet = self.current.as_ref().is_some_and(|candidate| {
-                        candidate.epoch == epoch && candidate.index == frame && !candidate.settling
-                    });
-                    self.start_ramp(
-                        if self.frame_wet && !bypass && !self.block_force_dry && !self.is_dead() {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                    );
-                    self.tail_dry = false;
-                    self.frame_concealed = false;
-                    self.render_frame = Some(frame);
-                }
-                if offset == self.hop.saturating_sub(FADE_SAMPLES) {
-                    let next_ready = self.next.as_ref().is_some_and(|candidate| {
-                        candidate.epoch == epoch
-                            && candidate.index == frame.wrapping_add(1)
-                            && !candidate.settling
-                    });
-                    self.tail_dry = !next_ready || bypass || self.block_force_dry || self.is_dead();
-                    if self.tail_dry {
-                        self.start_ramp(0.0);
-                    }
-                }
-                // Bypass and worker death ramp out over wet samples already in hand: a ramp
-                // started after hop - F continues into the next frame, which the tail check
-                // at hop - F guaranteed was in hand. Frames published before a death are valid.
-                let dead = self.is_dead();
-                let counted = !bypass && !dead;
-                let desired =
-                    self.frame_wet && !bypass && !self.block_force_dry && !self.tail_dry && !dead;
-                if desired && self.ramp_target != 1.0 {
-                    self.start_ramp(1.0);
-                } else if !desired && !self.tail_dry {
-                    self.start_ramp(0.0);
-                }
-                self.advance_ramp();
-                let use_wet = self.frame_wet && self.mix > 0.0;
-                if use_wet {
-                    if self.mix < 1.0 && counted {
-                        self.mark_concealed();
-                    }
-                    let wet = self
-                        .current
-                        .as_ref()
-                        .and_then(|candidate| candidate.samples.get(offset))
-                        .copied()
-                        .filter(|value| value.is_finite())
-                        .unwrap_or(0.0);
-                    wet * self.mix + dry * (1.0 - self.mix)
-                } else {
-                    if counted {
-                        self.mark_concealed();
-                    }
-                    dry
-                }
-            } else {
-                dry
-            }
+    /// Hands the completed staging frame to the worker.
+    fn submit_staged(&mut self, epoch: u32) {
+        self.staging.epoch = epoch;
+        self.staging.index = self.input_frame;
+        self.staging_fill = 0;
+        self.input_frame = self.input_frame.wrapping_add(1);
+        let staged = std::mem::replace(&mut self.staging, Frame::empty(epoch, self.input_frame));
+        #[cfg(test)]
+        let forced_drop = std::mem::take(&mut self.drop_next_input);
+        #[cfg(not(test))]
+        let forced_drop = false;
+        #[cfg(test)]
+        let submitted = (staged.epoch, staged.index);
+        if forced_drop || self.input.push(staged).is_err() {
+            self.shared
+                .counters
+                .input_dropped
+                .fetch_add(1, Ordering::Relaxed);
         } else {
-            0.0
-        };
-        self.sample_index = now.wrapping_add(1);
-        output
+            #[cfg(test)]
+            {
+                self.last_submitted = Some(submitted);
+            }
+            self.worker_thread.unpark();
+        }
+    }
+
+    /// Frame-level work at the first sample of a run: collect the worker's frames, read the
+    /// controls, and apply a frame transition and the tail check. Returns `(bypass, dead)`.
+    fn frame_events(
+        &mut self,
+        epoch: u32,
+        frame: u64,
+        new_frame: bool,
+        at_tail: bool,
+    ) -> (bool, bool) {
+        if new_frame {
+            self.shared.needed_frame.store(frame, Ordering::Release);
+        }
+        self.prepare_output_frame(epoch, frame);
+        let bypass = self.shared.bypass.load(Ordering::Acquire);
+        let dead = self.is_dead();
+        if new_frame {
+            self.frame_wet = self.current.as_ref().is_some_and(|candidate| {
+                candidate.epoch == epoch && candidate.index == frame && !candidate.settling
+            });
+            self.ramp.start(
+                if self.frame_wet && !bypass && !self.block_force_dry && !dead {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            self.tail_dry = false;
+            self.frame_concealed = false;
+            self.render_frame = Some(frame);
+        }
+        if at_tail {
+            let next_ready = self.next.as_ref().is_some_and(|candidate| {
+                candidate.epoch == epoch
+                    && candidate.index == frame.wrapping_add(1)
+                    && !candidate.settling
+            });
+            self.tail_dry = !next_ready || bypass || self.block_force_dry || dead;
+            if self.tail_dry {
+                self.ramp.start(0.0);
+            }
+        }
+        (bypass, dead)
     }
 
     fn prepare_output_frame(&mut self, epoch: u32, frame: u64) {
@@ -606,34 +810,6 @@ impl Engine {
             } else {
                 self.next = Some(candidate);
             }
-        }
-    }
-
-    fn start_ramp(&mut self, target: f32) {
-        if self.ramp_target != target || self.ramp_position >= FADE_SAMPLES {
-            self.ramp_from = self.mix;
-            self.ramp_target = target;
-            self.ramp_position = 0;
-        }
-    }
-
-    fn mark_concealed(&mut self) {
-        if !self.frame_concealed {
-            self.frame_concealed = true;
-            self.shared
-                .counters
-                .concealed
-                .fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn advance_ramp(&mut self) {
-        if self.ramp_position < FADE_SAMPLES {
-            let fraction = self.ramp_position as f32 / (FADE_SAMPLES - 1) as f32;
-            self.mix = self.ramp_from + (self.ramp_target - self.ramp_from) * fraction;
-            self.ramp_position += 1;
-        } else {
-            self.mix = self.ramp_target;
         }
     }
 

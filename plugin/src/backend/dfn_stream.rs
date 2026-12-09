@@ -107,6 +107,89 @@ pub(crate) trait DfnNetwork {
     fn reset(&mut self) -> Result<(), String>;
 }
 
+/// libDF's `frame_analysis` and `frame_synthesis` for `FFT_SIZE == 2 * HOP`, operation for
+/// operation, on preallocated buffers (libDF allocates two FFT-sized vectors per call and keeps
+/// the overlap memories private). The `DFState` supplies the window, the FFT plans and the
+/// analysis normalisation, and keeps the feature statistics.
+struct LappedTransform {
+    analysis_mem: Vec<f32>,
+    synthesis_mem: Vec<f32>,
+    /// FFT input of the analysis, FFT output of the synthesis.
+    time: Vec<f32>,
+    forward_scratch: Vec<Complex32>,
+    inverse_scratch: Vec<Complex32>,
+}
+
+const _: () = assert!(FFT_SIZE == 2 * HOP);
+
+impl LappedTransform {
+    fn new(df: &DFState) -> Self {
+        Self {
+            analysis_mem: vec![0.0; FFT_SIZE - HOP],
+            synthesis_mem: vec![0.0; FFT_SIZE - HOP],
+            time: vec![0.0; FFT_SIZE],
+            forward_scratch: df.fft_forward.make_scratch_vec(),
+            inverse_scratch: df.fft_inverse.make_scratch_vec(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.analysis_mem.fill(0.0);
+        self.synthesis_mem.fill(0.0);
+    }
+
+    fn analysis(
+        &mut self,
+        df: &DFState,
+        input: &[f32],
+        output: &mut [Complex32],
+    ) -> Result<(), String> {
+        let (first, second) = self.time.split_at_mut(FFT_SIZE - HOP);
+        let (window_first, window_second) = df.window.split_at(FFT_SIZE - HOP);
+        for ((x, &previous), &w) in first.iter_mut().zip(&self.analysis_mem).zip(window_first) {
+            *x = previous * w;
+        }
+        for ((x, &current), &w) in second.iter_mut().zip(input).zip(window_second) {
+            *x = current * w;
+        }
+        self.analysis_mem.copy_from_slice(input);
+        df.fft_forward
+            .process_with_scratch(&mut self.time, output, &mut self.forward_scratch)
+            .map_err(|error| format!("DeepFilterNet analysis FFT failed: {error}"))?;
+        for x in output.iter_mut() {
+            *x *= df.wnorm;
+        }
+        Ok(())
+    }
+
+    fn synthesis(
+        &mut self,
+        df: &DFState,
+        spectrum: &mut [Complex32],
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        // The inverse FFT zeroes the imaginary parts of DC and Nyquist and reports it as an
+        // error that libDF ignores; do the same here so every remaining error is real.
+        for bin in [0, N_FREQS - 1] {
+            if spectrum[bin].im != 0.0 {
+                spectrum[bin].im = 0.0;
+            }
+        }
+        df.fft_inverse
+            .process_with_scratch(spectrum, &mut self.time, &mut self.inverse_scratch)
+            .map_err(|error| format!("DeepFilterNet synthesis FFT failed: {error}"))?;
+        for (x, &w) in self.time.iter_mut().zip(&df.window) {
+            *x *= w;
+        }
+        let (first, second) = self.time.split_at(HOP);
+        for ((out, &x), &mem) in output.iter_mut().zip(first).zip(&self.synthesis_mem) {
+            *out = x + mem;
+        }
+        self.synthesis_mem.copy_from_slice(second);
+        Ok(())
+    }
+}
+
 /// DeepFilterNet3-LL streaming: libDF analysis, features, mask, deep filter and
 /// synthesis on the CPU around a per-hop network.
 pub struct DfnStream {
@@ -114,9 +197,11 @@ pub struct DfnStream {
     reset_error: Option<String>,
     df_state: DFState,
     pristine_df_state: DFState,
+    transform: LappedTransform,
     spec: Vec<Complex32>,
-    rolling_spec_buf_y: VecDeque<Vec<Complex32>>,
-    rolling_spec_buf_x: VecDeque<Vec<Complex32>>,
+    /// The last `DF_ORDER` noisy spectra, newest last: the deep filter, the post-filter and
+    /// the attenuation limit read them.
+    noisy_history: VecDeque<Vec<Complex32>>,
     feat_erb: Vec<f32>,
     feat_cplx: Vec<Complex32>,
     feat_spec: Vec<f32>,
@@ -138,20 +223,18 @@ impl DfnStream {
         let mut df_state = DFState::new(SAMPLE_RATE, FFT_SIZE, HOP, NB_ERB, MIN_NB_ERB_FREQS);
         df_state.init_norm_states(NB_DF);
         let pristine_df_state = df_state.clone();
-        let zero_spectra = || {
-            (0..DF_ORDER)
-                .map(|_| vec![Complex32::default(); N_FREQS])
-                .collect::<VecDeque<_>>()
-        };
+        let transform = LappedTransform::new(&df_state);
 
         Self {
             net,
             reset_error: None,
             df_state,
             pristine_df_state,
+            transform,
             spec: vec![Complex32::default(); N_FREQS],
-            rolling_spec_buf_y: zero_spectra(),
-            rolling_spec_buf_x: zero_spectra(),
+            noisy_history: (0..DF_ORDER)
+                .map(|_| vec![Complex32::default(); N_FREQS])
+                .collect(),
             feat_erb: vec![0.0; NB_ERB],
             feat_cplx: vec![Complex32::default(); NB_DF],
             feat_spec: vec![0.0; 2 * NB_DF],
@@ -223,19 +306,14 @@ impl DfnStream {
             return Ok(-15.0);
         }
 
-        self.df_state.analysis(input, &mut self.spec);
-        let mut y_frame = self
-            .rolling_spec_buf_y
-            .pop_front()
-            .ok_or_else(|| "DeepFilterNet enhanced spectrum history is empty".to_owned())?;
-        let mut x_frame = self
-            .rolling_spec_buf_x
+        self.transform
+            .analysis(&self.df_state, input, &mut self.spec)?;
+        let mut noisy = self
+            .noisy_history
             .pop_front()
             .ok_or_else(|| "DeepFilterNet noisy spectrum history is empty".to_owned())?;
-        y_frame.copy_from_slice(&self.spec);
-        x_frame.copy_from_slice(&self.spec);
-        self.rolling_spec_buf_y.push_back(y_frame);
-        self.rolling_spec_buf_x.push_back(x_frame);
+        noisy.copy_from_slice(&self.spec);
+        self.noisy_history.push_back(noisy);
 
         if self.atten_lim == Some(1.0) {
             output.copy_from_slice(input);
@@ -267,21 +345,15 @@ impl DfnStream {
             self.skip_counter += 1;
         }
 
+        // `spec` is the enhanced spectrum from here on; the noisy one stays in the history.
         if stages.apply_gains || stages.apply_gain_zeros {
-            let Some(spectrum) = self.rolling_spec_buf_y.get_mut(DF_ORDER - 1) else {
-                return Err("DeepFilterNet enhanced spectrum history is incomplete".to_owned());
-            };
-            self.df_state.apply_mask(spectrum, &self.mask);
+            self.df_state.apply_mask(&mut self.spec, &self.mask);
         }
-        let Some(enhanced) = self.rolling_spec_buf_y.get(DF_ORDER - 1) else {
-            return Err("DeepFilterNet enhanced spectrum history is incomplete".to_owned());
-        };
-        self.spec.copy_from_slice(enhanced);
         if stages.apply_df {
-            apply_df_filter(&self.rolling_spec_buf_x, &self.coefs, &mut self.spec)?;
+            apply_df_filter(&self.noisy_history, &self.coefs, &mut self.spec)?;
         }
 
-        let Some(noisy) = self.rolling_spec_buf_x.get(DF_ORDER - 1) else {
+        let Some(noisy) = self.noisy_history.get(DF_ORDER - 1) else {
             return Err("DeepFilterNet noisy spectrum history is incomplete".to_owned());
         };
         if stages.apply_gains && self.post_filter {
@@ -294,19 +366,17 @@ impl DfnStream {
                 *enhanced += noisy * limit;
             }
         }
-        self.df_state.synthesis(&mut self.spec, output);
+        self.transform
+            .synthesis(&self.df_state, &mut self.spec, output)?;
         Ok(lsnr)
     }
 
     /// Everything but the network and the controls.
     fn reset_history(&mut self) {
         self.df_state = self.pristine_df_state.clone();
+        self.transform.reset();
         self.spec.fill(Complex32::default());
-        for spectrum in self
-            .rolling_spec_buf_y
-            .iter_mut()
-            .chain(self.rolling_spec_buf_x.iter_mut())
-        {
+        for spectrum in &mut self.noisy_history {
             spectrum.fill(Complex32::default());
         }
         self.feat_erb.fill(0.0);
