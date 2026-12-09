@@ -30,6 +30,6 @@ pkgbase = clearvoice
 	options = !lto
 	options = !debug
 	source = clearvoice-1.0.2.tar.gz::https://github.com/LLJY/clearvoice/archive/refs/tags/v1.0.2.tar.gz
-	sha256sums = SKIP
+	sha256sums = 1f2016cef9f03799ab3ccdea2d8b70f407897c51d774b1c30c44b4c8578a1ca7
 
 pkgname = clearvoice
