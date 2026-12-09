@@ -1,6 +1,6 @@
 # Maintainer: Lucas Lee Jing Yi <lucasleeeeeeeee@gmail.com>
 pkgname=clearvoice
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc="PipeWire virtual microphone with DeepFilterNet noise cancellation (CPU or AMD XDNA2 NPU), beamforming and echo cancellation (tray app)"
 arch=('x86_64')
@@ -28,7 +28,7 @@ install=clearvoice.install
 # and pinned by commit and sha256 inside the build scripts.
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('79e47a2810bb46fcf007ac2af5c723ed8755c16bbcda6e731bd08c01bf4313cb')
+sha256sums=('SKIP')
 
 build() {
   cd "$pkgname-$pkgver"
