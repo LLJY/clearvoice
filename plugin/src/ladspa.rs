@@ -3,6 +3,7 @@ use std::os::raw::{c_char, c_int, c_ulong};
 use std::ptr;
 
 use crate::engine::{BACKEND_CONTROL_SLOTS, BackendFactory, Engine};
+use crate::voice::Voice;
 
 pub type LadspaData = f32;
 pub type LadspaHandle = *mut c_void;
@@ -283,21 +284,66 @@ static DFN_NPU_DESCRIPTOR: Descriptor = descriptor(
     c"ClearVoice DeepFilterNet3-LL NPU (constant latency)",
 );
 
+const VOICE_PORT_DESCRIPTORS: [c_int; 4] = [9, 10, 10, 5];
+const VOICE_PORT_NAMES: [*const c_char; 4] = [
+    c"Audio In".as_ptr(),
+    c"Out L".as_ptr(),
+    c"Out R".as_ptr(),
+    c"Studio Voice".as_ptr(),
+];
+const VOICE_PORT_HINTS: [PortRangeHint; 4] = [
+    PORT_HINTS[0],
+    PORT_HINTS[0],
+    PORT_HINTS[0],
+    PortRangeHint {
+        hint_descriptor: 580, // TOGGLED | DEFAULT_1 (LADSPA allows no other hint with TOGGLED)
+        lower_bound: 0.0,
+        upper_bound: 0.0,
+    },
+];
+
+// Compressor -> de-esser -> limiter on one mono input, copied to both outputs. Not a noise
+// model: no PluginSpec, so `models()` and `backend_factory` never see it. Fixed local LADSPA
+// ID 0xC1EA09; the sample rate comes from instantiate.
+static VOICE_DESCRIPTOR: Descriptor = Descriptor {
+    unique_id: 0x00C1_EA09,
+    label: c"clearvoice_voice_dynamics".as_ptr(),
+    properties: 0,
+    name: c"ClearVoice Voice Dynamics".as_ptr(),
+    maker: c"ClearVoice".as_ptr(),
+    copyright: c"None".as_ptr(),
+    port_count: 4,
+    port_descriptors: VOICE_PORT_DESCRIPTORS.as_ptr(),
+    port_names: VOICE_PORT_NAMES.as_ptr(),
+    port_range_hints: VOICE_PORT_HINTS.as_ptr(),
+    implementation_data: ptr::null_mut(),
+    instantiate: Some(voice_instantiate),
+    connect_port: Some(voice_connect_port),
+    activate: Some(voice_activate),
+    run: Some(voice_run),
+    run_adding: None,
+    set_run_adding_gain: None,
+    deactivate: None,
+    cleanup: Some(voice_cleanup),
+};
+
 // The index order is ABI: append new descriptors at the end.
-static DESCRIPTORS: [&Descriptor; 6] = [
+static DESCRIPTORS: [&Descriptor; 7] = [
     &DFN_DESCRIPTOR,
     &FASTENHANCER_B_DESCRIPTOR,
     &FASTENHANCER_S_DESCRIPTOR,
     &FASTENHANCER_M_DESCRIPTOR,
     &DFN_INT8_DESCRIPTOR,
     &DFN_NPU_DESCRIPTOR,
+    &VOICE_DESCRIPTOR,
 ];
 
+/// The noise models among `DESCRIPTORS`: the ones with a `PluginSpec`.
 fn specs() -> impl Iterator<Item = &'static PluginSpec> {
-    DESCRIPTORS.iter().map(|descriptor| {
-        // SAFETY: every entry of DESCRIPTORS is built by `descriptor(&SPEC, ..)`, so its
-        // implementation_data points to that static PluginSpec.
-        unsafe { &*descriptor.implementation_data.cast::<PluginSpec>() }
+    DESCRIPTORS.iter().filter_map(|descriptor| {
+        // SAFETY: a noise-model descriptor is built by `descriptor(&SPEC, ..)`, so its
+        // implementation_data points to that static PluginSpec; `VOICE_DESCRIPTOR` has none.
+        unsafe { descriptor.implementation_data.cast::<PluginSpec>().as_ref() }
     })
 }
 
@@ -458,6 +504,85 @@ unsafe extern "C" fn cleanup(handle: LadspaHandle) {
     }
 }
 
+struct VoiceInstance {
+    voice: Voice,
+    /// Audio In, Out L, Out R, Studio Voice.
+    ports: [*mut LadspaData; 4],
+}
+
+unsafe extern "C" fn voice_instantiate(
+    _descriptor: *const Descriptor,
+    sample_rate: c_ulong,
+) -> LadspaHandle {
+    let Some(voice) = u32::try_from(sample_rate).ok().and_then(Voice::new) else {
+        eprintln!(
+            "clearvoice-ladspa fatal label=clearvoice_voice_dynamics reason=unsupported sample rate {sample_rate}"
+        );
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(VoiceInstance {
+        voice,
+        ports: [ptr::null_mut(); 4],
+    }))
+    .cast()
+}
+
+unsafe extern "C" fn voice_connect_port(handle: LadspaHandle, port: c_ulong, data: *mut LadspaData) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `voice_instantiate` and remains host-owned.
+    let instance = unsafe { &mut *handle.cast::<VoiceInstance>() };
+    if let Some(slot) = usize::try_from(port)
+        .ok()
+        .and_then(|port| instance.ports.get_mut(port))
+    {
+        *slot = data;
+    }
+}
+
+unsafe extern "C" fn voice_activate(handle: LadspaHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `voice_instantiate` and remains host-owned.
+    unsafe { &mut *handle.cast::<VoiceInstance>() }.voice.activate();
+}
+
+unsafe extern "C" fn voice_run(handle: LadspaHandle, sample_count: c_ulong) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `voice_instantiate` and remains host-owned.
+    let instance = unsafe { &mut *handle.cast::<VoiceInstance>() };
+    let [input, out_l, out_r, studio_voice] = instance.ports;
+    let Ok(count) = usize::try_from(sample_count) else {
+        return;
+    };
+    if input.is_null() || out_l.is_null() {
+        return;
+    }
+    // SAFETY: connected ports point to `sample_count` samples (control ports to one value)
+    // supplied by the host; `ptr::copy` tolerates in-place hosts that alias input and output.
+    unsafe {
+        if !studio_voice.is_null() {
+            instance.voice.set_studio_voice(studio_voice.read() > 0.0);
+        }
+        ptr::copy(input, out_l, count);
+        instance.voice.process(std::slice::from_raw_parts_mut(out_l, count));
+        if !out_r.is_null() {
+            ptr::copy(out_l, out_r, count);
+        }
+    }
+}
+
+unsafe extern "C" fn voice_cleanup(handle: LadspaHandle) {
+    if !handle.is_null() {
+        // SAFETY: this consumes the unique Box created by `voice_instantiate`.
+        drop(unsafe { Box::from_raw(handle.cast::<VoiceInstance>()) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,7 +701,7 @@ mod tests {
         let exported_ptr = ladspa_descriptor(0);
         assert!(!exported_ptr.is_null());
         let exported = unsafe { &*exported_ptr };
-        assert!(ladspa_descriptor(6).is_null());
+        assert!(ladspa_descriptor(7).is_null());
         assert_eq!(
             models().collect::<Vec<_>>(),
             [
@@ -721,6 +846,89 @@ mod tests {
             run(ptr::null_mut(), 0);
             deactivate(ptr::null_mut());
             cleanup(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn voice_dynamics_descriptor_is_the_last_export_and_limits_with_studio_voice() {
+        let descriptor_ptr = ladspa_descriptor(6);
+        assert!(!descriptor_ptr.is_null());
+        let voice = unsafe { &*descriptor_ptr };
+        assert_eq!(voice.unique_id, 0x00C1_EA09);
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(voice.label) }.to_bytes(),
+            b"clearvoice_voice_dynamics"
+        );
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(voice.name) }.to_bytes(),
+            b"ClearVoice Voice Dynamics"
+        );
+        assert_eq!(voice.port_count, 4);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(voice.port_descriptors, 4) },
+            [9, 10, 10, 5]
+        );
+        let names = unsafe { std::slice::from_raw_parts(voice.port_names, 4) };
+        let names: Vec<&[u8]> = names
+            .iter()
+            .map(|name| unsafe { std::ffi::CStr::from_ptr(*name) }.to_bytes())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                b"Audio In".as_slice(),
+                b"Out L",
+                b"Out R",
+                b"Studio Voice"
+            ]
+        );
+        // LADSPA_HINT_TOGGLED | LADSPA_HINT_DEFAULT_1: Studio Voice is on unless set otherwise.
+        let hints = unsafe { std::slice::from_raw_parts(voice.port_range_hints, 4) };
+        assert_eq!(hints[3].hint_descriptor, 0x4 | 0x240);
+
+        // The sample rate comes from instantiate.
+        assert!(unsafe { voice_instantiate(descriptor_ptr, 4_000) }.is_null());
+        let handle = unsafe { voice_instantiate(descriptor_ptr, 44_100) };
+        assert!(!handle.is_null());
+        unsafe { voice_cleanup(handle) };
+
+        let mut input = [0.0f32; 480];
+        let mut out_l = [0.0f32; 480];
+        let mut out_r = [0.0f32; 480];
+        // A full-scale sawtooth: the compressor alone lets its onset above 1, the limiter does not.
+        let mut peaks = [0.0f32; 2];
+        for (slot, mut studio_voice) in [1.0f32, 0.0].into_iter().enumerate() {
+            let handle = unsafe { voice_instantiate(descriptor_ptr, 48_000) };
+            assert!(!handle.is_null());
+            unsafe {
+                voice_connect_port(handle, 0, input.as_mut_ptr());
+                voice_connect_port(handle, 1, out_l.as_mut_ptr());
+                voice_connect_port(handle, 2, out_r.as_mut_ptr());
+                voice_connect_port(handle, 3, &mut studio_voice);
+                voice_connect_port(handle, 4, ptr::null_mut());
+                voice_activate(handle);
+            }
+            for block in 0..20 {
+                for (index, sample) in input.iter_mut().enumerate() {
+                    *sample = ((block * 480 + index) % 100) as f32 / 50.0 - 1.0;
+                }
+                unsafe { voice_run(handle, input.len() as c_ulong) };
+                assert!(out_l == out_r, "both outputs carry the same samples");
+                peaks[slot] = out_l.iter().fold(peaks[slot], |peak, s| peak.max(s.abs()));
+            }
+            unsafe {
+                voice_connect_port(handle, 0, ptr::null_mut());
+                voice_run(handle, 480);
+                voice_cleanup(handle);
+            }
+        }
+        assert!(peaks[0] > 0.5 && peaks[0] <= 0.891_251, "studio voice on: {}", peaks[0]);
+        assert!(peaks[1] > 1.0, "studio voice off: {}", peaks[1]);
+        unsafe {
+            voice_run(ptr::null_mut(), 0);
+            voice_activate(ptr::null_mut());
+            voice_connect_port(ptr::null_mut(), 0, ptr::null_mut());
+            voice_cleanup(ptr::null_mut());
         }
     }
 

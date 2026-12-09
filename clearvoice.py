@@ -84,6 +84,7 @@ DEEPFILTER_SO = "libdeep_filter_ladspa.so"
 DEEPFILTER_LABEL_MONO = "deep_filter_mono"
 DEEPFILTER_LABEL_STEREO = "deep_filter_stereo"
 CLEARVOICE_LADSPA_PLUGIN = _lib_path("ladspa/libclearvoice_ladspa.so")
+VOICE_DYNAMICS_LABEL = "clearvoice_voice_dynamics"
 # Noise models in tray order: (config id, display name, ClearVoice LADSPA label or None
 # for the stock plugin, family). Family "dfn" models take the DeepFilterNet controls.
 # Adding a backend is one row here plus its descriptor in plugin/src/ladspa.rs.
@@ -1406,8 +1407,13 @@ def _pw_conf_filter_chain(
     studio_voice: bool = True,
     model: str = "stock",
     latency_ms: int = 35,
+    dynamics_plugin: str | None = None,
 ) -> str:
-    """Build a PipeWire config that loads a DeepFilterNet filter-chain."""
+    """Build a PipeWire config that loads a DeepFilterNet filter-chain.
+
+    *dynamics_plugin* (the ClearVoice LADSPA plugin) runs the output dynamics as one
+    mono node; None runs them with the Calf LV2 plugins.
+    """
     if not isinstance(model, str) or model not in NOISE_MODELS:
         model = "stock"
     latency_ms = _clamp_latency_ms(latency_ms)
@@ -1442,7 +1448,11 @@ def _pw_conf_filter_chain(
         target_line = f'target.object = "{target_source}"'
 
     studio_pre_nodes = ""
-    studio_post_nodes = ""
+    pre_links = (
+        '                    { output = "pretrim:Out" input = "deepfilter:Audio In" }\n'
+        '                    { output = "deepfilter:Audio Out" input = "restore:In" }\n'
+    )
+    dynamics_input = "restore:Out"
     if studio_voice:
         studio_pre_nodes = (
             "                    { type = builtin name = hpf label = bq_highpass\n"
@@ -1452,63 +1462,98 @@ def _pw_conf_filter_chain(
             "                    { type = builtin name = lowmid label = bq_peaking\n"
             '                        control = { "Freq" = 350.0 "Q" = 1.0 "Gain" = -1.0 } }\n'
         )
-        studio_post_nodes = (
-            "                    {\n"
-            "                        type   = lv2\n"
-            "                        name   = deesser\n"
-            '                        plugin = "http://calf.sourceforge.net/plugins/Deesser"\n'
-            "                        control = {\n"
-            '                            "bypass"    = 0\n'
-            '                            "detection" = 0\n'
-            '                            "mode"      = 1\n'
-            '                            "threshold" = 0.18\n'
-            '                            "ratio"     = 3.0\n'
-            '                            "laxity"    = 15\n'
-            '                            "makeup"    = 1.0\n'
-            '                            "f1_freq"   = 6000.0\n'
-            '                            "f2_freq"   = 6000.0\n'
-            "                        }\n"
-            "                    }\n"
-            "                    {\n"
-            "                        type   = lv2\n"
-            "                        name   = limiter\n"
-            '                        plugin = "http://calf.sourceforge.net/plugins/Limiter"\n'
-            "                        control = {\n"
-            '                            "bypass"       = 0\n'
-            '                            "level_in"     = 1.0\n'
-            '                            "level_out"    = 1.0\n'
-            '                            "limit"        = 0.891251\n'
-            '                            "attack"       = 0.5\n'
-            '                            "release"      = 50.0\n'
-            '                            "asc"          = 1\n'
-            '                            "asc_coeff"    = 0.5\n'
-            '                            "oversampling" = 1\n'
-            '                            "auto_level"   = 0\n'
-            "                        }\n"
-            "                    }\n"
-        )
-
-    if studio_voice:
-        links = (
-            '                    { output = "pretrim:Out" input = "deepfilter:Audio In" }\n'
-            '                    { output = "deepfilter:Audio Out" input = "restore:In" }\n'
+        pre_links += (
             '                    { output = "restore:Out" input = "hpf:In" }\n'
             '                    { output = "hpf:Out" input = "body:In" }\n'
             '                    { output = "body:Out" input = "lowmid:In" }\n'
-            '                    { output = "lowmid:Out" input = "agc:in_l" }\n'
-            '                    { output = "lowmid:Out" input = "agc:in_r" }\n'
-            '                    { output = "agc:out_l" input = "deesser:in_l" }\n'
-            '                    { output = "agc:out_r" input = "deesser:in_r" }\n'
-            '                    { output = "deesser:out_l" input = "limiter:in_l" }\n'
-            '                    { output = "deesser:out_r" input = "limiter:in_r" }\n'
+        )
+        dynamics_input = "lowmid:Out"
+
+    # Calibrated output leveling (a compressor) always; Studio Voice adds a de-esser and a
+    # limiter. The ClearVoice plugin runs all three as one mono node, ported from the Calf
+    # plugins below at a fraction of their CPU; without it, Calf runs them in stereo.
+    if dynamics_plugin:
+        dynamics_nodes = (
+            "                    {\n"
+            "                        type   = ladspa\n"
+            "                        name   = dynamics\n"
+            f"                        plugin = {dynamics_plugin}\n"
+            f"                        label  = {VOICE_DYNAMICS_LABEL}\n"
+            f'                        control = {{ "Studio Voice" = {int(studio_voice)} }}\n'
+            "                    }\n"
+        )
+        dynamics_links = (
+            f'                    {{ output = "{dynamics_input}" input = "dynamics:Audio In" }}\n'
         )
     else:
-        links = (
-            '                    { output = "pretrim:Out" input = "deepfilter:Audio In" }\n'
-            '                    { output = "deepfilter:Audio Out" input = "restore:In" }\n'
-            '                    { output = "restore:Out" input = "agc:in_l" }\n'
-            '                    { output = "restore:Out" input = "agc:in_r" }\n'
+        dynamics_nodes = (
+            "                    # Calibrated output leveling\n"
+            "                    {\n"
+            "                        type   = lv2\n"
+            "                        name   = agc\n"
+            '                        plugin = "http://calf.sourceforge.net/plugins/Compressor"\n'
+            "                        control = {\n"
+            '                            "bypass"      = 0\n'
+            '                            "level_in"    = 1.0\n'
+            '                            "threshold"   = 0.15\n'  # ~-16dB, catches quiet speech
+            '                            "ratio"       = 4.0\n'  # strong compression
+            '                            "attack"      = 10.0\n'  # 10ms, catches syllables
+            '                            "release"     = 150.0\n'  # 150ms, smooth
+            '                            "makeup"      = 2.5\n'  # bring compressed signal up
+            '                            "knee"        = 4.0\n'  # soft knee for natural sound
+            '                            "detection"   = 0\n'  # RMS detection
+            '                            "stereo_link" = 1\n'
+            '                            "mix"         = 1.0\n'  # 100% wet
+            "                        }\n"
+            "                    }\n"
         )
+        dynamics_links = (
+            f'                    {{ output = "{dynamics_input}" input = "agc:in_l" }}\n'
+            f'                    {{ output = "{dynamics_input}" input = "agc:in_r" }}\n'
+        )
+        if studio_voice:
+            dynamics_nodes += (
+                "                    {\n"
+                "                        type   = lv2\n"
+                "                        name   = deesser\n"
+                '                        plugin = "http://calf.sourceforge.net/plugins/Deesser"\n'
+                "                        control = {\n"
+                '                            "bypass"    = 0\n'
+                '                            "detection" = 0\n'
+                '                            "mode"      = 1\n'
+                '                            "threshold" = 0.18\n'
+                '                            "ratio"     = 3.0\n'
+                '                            "laxity"    = 15\n'
+                '                            "makeup"    = 1.0\n'
+                '                            "f1_freq"   = 6000.0\n'
+                '                            "f2_freq"   = 6000.0\n'
+                "                        }\n"
+                "                    }\n"
+                "                    {\n"
+                "                        type   = lv2\n"
+                "                        name   = limiter\n"
+                '                        plugin = "http://calf.sourceforge.net/plugins/Limiter"\n'
+                "                        control = {\n"
+                '                            "bypass"       = 0\n'
+                '                            "level_in"     = 1.0\n'
+                '                            "level_out"    = 1.0\n'
+                '                            "limit"        = 0.891251\n'
+                '                            "attack"       = 0.5\n'
+                '                            "release"      = 50.0\n'
+                '                            "asc"          = 1\n'
+                '                            "asc_coeff"    = 0.5\n'
+                '                            "oversampling" = 1\n'
+                '                            "auto_level"   = 0\n'
+                "                        }\n"
+                "                    }\n"
+            )
+            dynamics_links += (
+                '                    { output = "agc:out_l" input = "deesser:in_l" }\n'
+                '                    { output = "agc:out_r" input = "deesser:in_r" }\n'
+                '                    { output = "deesser:out_l" input = "limiter:in_l" }\n'
+                '                    { output = "deesser:out_r" input = "limiter:in_r" }\n'
+            )
+    links = pre_links + dynamics_links
 
     return (
         "# ClearVoice filter-chain (auto-generated)\n"
@@ -1552,26 +1597,7 @@ def _pw_conf_filter_chain(
         "                    { type = builtin name = restore label = linear\n"
         '                        control = { "Mult" = 1.584893192 "Add" = 0.0 } }\n'
         f"{studio_pre_nodes}"
-        "                    # Calibrated output leveling\n"
-        "                    {\n"
-        "                        type   = lv2\n"
-        "                        name   = agc\n"
-        '                        plugin = "http://calf.sourceforge.net/plugins/Compressor"\n'
-        "                        control = {\n"
-        '                            "bypass"      = 0\n'
-        '                            "level_in"    = 1.0\n'
-        '                            "threshold"   = 0.15\n'  # ~-16dB, catches quiet speech
-        '                            "ratio"       = 4.0\n'  # strong compression
-        '                            "attack"      = 10.0\n'  # 10ms, catches syllables
-        '                            "release"     = 150.0\n'  # 150ms, smooth
-        '                            "makeup"      = 2.5\n'  # bring compressed signal up
-        '                            "knee"        = 4.0\n'  # soft knee for natural sound
-        '                            "detection"   = 0\n'  # RMS detection
-        '                            "stereo_link" = 1\n'
-        '                            "mix"         = 1.0\n'  # 100% wet
-        "                        }\n"
-        "                    }\n"
-        f"{studio_post_nodes}"
+        f"{dynamics_nodes}"
         "                ]\n"
         "                links = [\n"
         f"{links}"
@@ -1849,6 +1875,7 @@ class PipelineManager:
         self._plugin_fallback = False
         self._fallback_notice: str | None = None
         self._fc_model: str | None = None
+        self._fc_native_dynamics = False  # the running filter-chain loads the ClearVoice plugin
         self._fc_log_reader = None  # same inode as the filter-chain's stderr
         self._fc_log_pending = ""
         self._fc_stats_previous: tuple[int, int] | None = None
@@ -1939,9 +1966,13 @@ class PipelineManager:
         if self._plugin_fallback:
             return
         self._plugin_fallback = True
+        failed = (
+            "ClearVoice voice dynamics"
+            if self.noise_model == "stock"
+            else NOISE_MODELS.get(self.noise_model, "Selected noise model")
+        )
         message = (
-            f"{NOISE_MODELS.get(self.noise_model, 'Selected noise model')} failed; "
-            f"using stock DeepFilterNet for this session: {reason}"
+            f"{failed} failed; using stock DeepFilterNet and Calf for this session: {reason}"
         )
         self._fallback_notice = message
         log.error(message)
@@ -2703,7 +2734,12 @@ class PipelineManager:
             reader.close()
 
     def _launch_filter_chain(
-        self, model: str, plugin_path: str, target_source: str, nc: dict
+        self,
+        model: str,
+        plugin_path: str,
+        target_source: str,
+        nc: dict,
+        dynamics_plugin: str | None = None,
     ) -> tuple[bool, str]:
         conf = _pw_conf_filter_chain(
             plugin_path=plugin_path,
@@ -2716,10 +2752,12 @@ class PipelineManager:
             studio_voice=self.studio_enabled,
             model=model,
             latency_ms=nc.get("latency_ms", 35),
+            dynamics_plugin=dynamics_plugin,
         )
         conf_path = RUNTIME_DIR / "filter-chain.conf"
         conf_path.write_text(conf)
         self._fc_model = model
+        self._fc_native_dynamics = dynamics_plugin is not None
         self._fc_crash_counted = False
         self._fc_log_pending = ""
         self._fc_stats_previous = None
@@ -2777,9 +2815,17 @@ class PipelineManager:
                 model = "stock"
             else:
                 plugin_path = str(CLEARVOICE_LADSPA_PLUGIN)
+        # The ClearVoice plugin also runs the output dynamics; a fallback goes back to Calf.
+        dynamics_plugin = (
+            str(CLEARVOICE_LADSPA_PLUGIN)
+            if not self._plugin_fallback and CLEARVOICE_LADSPA_PLUGIN.is_file()
+            else None
+        )
 
-        ok, reason = self._launch_filter_chain(model, plugin_path, target_source, nc)
-        if ok or model == "stock" or self._shutdown_pending():
+        ok, reason = self._launch_filter_chain(
+            model, plugin_path, target_source, nc, dynamics_plugin
+        )
+        if ok or (model == "stock" and dynamics_plugin is None) or self._shutdown_pending():
             if self._shutdown_pending():
                 return False, "Pipeline shutdown requested"
             return ok, reason
@@ -3203,6 +3249,12 @@ class PipelineManager:
                 f"filter-chain crashed twice within 60 seconds (latest pid={pid})"
             )
 
+    @property
+    def _fc_loads_clearvoice_plugin(self) -> bool:
+        """A noise model or the output dynamics from libclearvoice_ladspa.so: its fatal
+        log lines and crashes count toward the stock + Calf fallback."""
+        return self._fc_model in CLEARVOICE_LADSPA_LABELS or self._fc_native_dynamics
+
     def check_health(self) -> bool:
         # Never block the GTK thread; a busy lifecycle lock means a stop/start is in
         # progress, whose intentional terminations must not count as crashes.
@@ -3216,10 +3268,7 @@ class PipelineManager:
     def _check_health_locked(self) -> bool:
         if not self._running or self._transitioning:
             return True
-        if (
-            self._fc_model in CLEARVOICE_LADSPA_LABELS
-            and self._consume_filter_chain_log()
-        ):
+        if self._fc_loads_clearvoice_plugin and self._consume_filter_chain_log():
             return False
         dead = []
         for attr, name in (
@@ -3234,10 +3283,7 @@ class PipelineManager:
                     dead.append((name, proc.pid, returncode))
         if dead:
             for name, pid, rc in dead:
-                if (
-                    name == "filter-chain"
-                    and self._fc_model in CLEARVOICE_LADSPA_LABELS
-                ):
+                if name == "filter-chain" and self._fc_loads_clearvoice_plugin:
                     self._record_filter_chain_crash(pid)
                 if rc < 0:
                     try:

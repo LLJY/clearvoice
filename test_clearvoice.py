@@ -2279,6 +2279,40 @@ def test_custom_filter_chain_start_failure_retries_stock_once():
     save.assert_not_called()
 
 
+def test_native_voice_dynamics_replace_the_calf_plugins_with_one_mono_node():
+    for studio, source in ((True, "lowmid:Out"), (False, "restore:Out")):
+        conf = clearvoice._pw_conf_filter_chain(
+            "/stock.so", studio_voice=studio, dynamics_plugin="/cv.so"
+        )
+        assert "calf.sourceforge.net" not in conf
+        assert f"label  = {clearvoice.VOICE_DYNAMICS_LABEL}" in conf
+        assert f'"Studio Voice" = {int(studio)}' in conf
+        # One mono input; its two unconnected outputs keep the virtual mic stereo.
+        assert re.findall(r'input = "dynamics:[^"]+"', conf) == ['input = "dynamics:Audio In"']
+        assert f'{{ output = "{source}" input = "dynamics:Audio In" }}' in conf
+        assert "output = \"dynamics:" not in conf
+
+
+def test_stock_model_retries_with_calf_when_the_native_dynamics_fail():
+    manager = clearvoice.PipelineManager(_config())
+    with tempfile.TemporaryDirectory() as directory:
+        plugin = Path(directory) / "plugin.so"
+        plugin.touch()
+        with (
+            patch.object(clearvoice, "CLEARVOICE_LADSPA_PLUGIN", plugin),
+            patch.object(
+                manager,
+                "_launch_filter_chain",
+                side_effect=[(False, "cannot create label clearvoice_voice_dynamics"), (True, "")],
+            ) as launch,
+        ):
+            assert manager._start_filter_chain("mic", "/stock.so")[0]
+    first, second = launch.call_args_list
+    assert first.args[0] == "stock" and first.args[4] == str(plugin)
+    assert second.args[0] == "stock" and len(second.args) == 4  # Calf dynamics
+    assert "voice dynamics failed" in manager.take_fallback_notice()
+
+
 def test_filter_chain_process_exit_is_a_start_failure():
     manager = clearvoice.PipelineManager(_config())
     process = Mock(poll=Mock(return_value=1))
@@ -2813,32 +2847,35 @@ def test_health_check_skips_while_lifecycle_lock_is_held():
     assert not manager.plugin_fallback_active
 
 
-def test_two_custom_filter_chain_crashes_in_60_seconds_fall_back_to_stock():
-    config = _config()
-    config["noise_cancellation"]["model"] = "fastenhancer-s"
-    manager = clearvoice.PipelineManager(config)
-    manager._running = True
-    manager._fc_model = "fastenhancer-s"
-    manager._fc_proc = Mock(pid=81, poll=Mock(return_value=1))
-    clock = [10.0]
-    with tempfile.TemporaryDirectory() as directory:
-        with (
-            patch.object(clearvoice, "RUNTIME_DIR", Path(directory)),
-            patch.object(
-                clearvoice.time, "monotonic", side_effect=lambda: clock[0]
-            ),
-            patch.object(clearvoice, "save_config") as save,
-        ):
-            assert not manager.check_health()
-            assert not manager.plugin_fallback_active
-            manager._fc_crash_counted = False
-            manager._fc_proc = Mock(pid=82, poll=Mock(return_value=-9))
-            clock[0] = 50.0
-            assert not manager.check_health()
-    assert manager.plugin_fallback_active
-    assert "twice within 60 seconds" in manager.take_fallback_notice()
-    assert config["noise_cancellation"]["model"] == "fastenhancer-s"
-    save.assert_not_called()
+def test_two_crashes_of_the_clearvoice_plugin_in_60_seconds_fall_back_to_stock():
+    # A custom noise model, and the stock model whose output dynamics load the plugin.
+    for model, native_dynamics in (("fastenhancer-s", False), ("stock", True)):
+        config = _config()
+        config["noise_cancellation"]["model"] = model
+        manager = clearvoice.PipelineManager(config)
+        manager._running = True
+        manager._fc_model = model
+        manager._fc_native_dynamics = native_dynamics
+        manager._fc_proc = Mock(pid=81, poll=Mock(return_value=1))
+        clock = [10.0]
+        with tempfile.TemporaryDirectory() as directory:
+            with (
+                patch.object(clearvoice, "RUNTIME_DIR", Path(directory)),
+                patch.object(
+                    clearvoice.time, "monotonic", side_effect=lambda: clock[0]
+                ),
+                patch.object(clearvoice, "save_config") as save,
+            ):
+                assert not manager.check_health()
+                assert not manager.plugin_fallback_active
+                manager._fc_crash_counted = False
+                manager._fc_proc = Mock(pid=82, poll=Mock(return_value=-9))
+                clock[0] = 50.0
+                assert not manager.check_health()
+        assert manager.plugin_fallback_active
+        assert "twice within 60 seconds" in manager.take_fallback_notice()
+        assert config["noise_cancellation"]["model"] == model
+        save.assert_not_called()
 
 
 def test_clearvoice_stats_warn_only_above_five_percent_concealment():
