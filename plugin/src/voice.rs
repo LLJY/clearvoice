@@ -1,6 +1,10 @@
 //! Mono port of the mic post-processing ClearVoice ran through three Calf 0.90.9 LV2
 //! plugins (Compressor, Deesser, Limiter), configured as `clearvoice.py` configured them.
 //!
+//! Derived from Calf 0.90.9 (`modules_comp.cpp`, `modules_limit.cpp`, `audio_fx.cpp`):
+//! Copyright (C) 2001-2010 Krzysztof Foltman, Markus Schmidt, Thor Harald Johansen and others,
+//! licensed under the GNU LGPL 2.1 or later.
+//!
 //! Calf instances are stereo and ClearVoice fed both inputs the same mono signal with linked
 //! detection, so L and R stay bit-identical through the whole chain and one channel carries all
 //! the state. Meters, bypass crossfades, GUI state and the unused parameters (mix, level in/out,
