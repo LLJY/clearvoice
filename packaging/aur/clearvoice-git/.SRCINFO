@@ -6,22 +6,20 @@ pkgbase = clearvoice-git
 	install = clearvoice.install
 	arch = x86_64
 	license = GPL-3.0-or-later
+	license = BSD-3-Clause
 	checkdepends = python-pytest
 	makedepends = git
-	makedepends = meson
-	makedepends = ninja
-	makedepends = pkgconf
 	makedepends = rust
 	makedepends = uv
 	makedepends = curl
 	depends = pipewire
 	depends = pipewire-pulse
+	depends = pipewire-audio
 	depends = wireplumber>=0.5.15
 	depends = python>=3.11
 	depends = python-gobject
 	depends = gtk3
 	depends = libayatana-appindicator
-	depends = webrtc-audio-processing-0.3
 	depends = calf
 	depends = libdeep_filter_ladspa
 	depends = onnxruntime
