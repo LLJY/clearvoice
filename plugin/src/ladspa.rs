@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::os::raw::{c_char, c_int, c_ulong};
 use std::ptr;
 
+use crate::beamformer::{Beamformer, DEFAULT_SPACING_MM};
 use crate::engine::{BACKEND_CONTROL_SLOTS, BackendFactory, Engine};
 use crate::voice::Voice;
 
@@ -327,8 +328,57 @@ static VOICE_DESCRIPTOR: Descriptor = Descriptor {
     cleanup: Some(voice_cleanup),
 };
 
+const BEAMFORMER_PORT_DESCRIPTORS: [c_int; 4] = [9, 9, 10, 5];
+const BEAMFORMER_PORT_NAMES: [*const c_char; 4] = [
+    c"In FL".as_ptr(),
+    c"In FR".as_ptr(),
+    c"Out".as_ptr(),
+    c"Mic spacing (mm)".as_ptr(),
+];
+const BEAMFORMER_PORT_HINTS: [PortRangeHint; 4] = [
+    PORT_HINTS[0],
+    PORT_HINTS[0],
+    PORT_HINTS[0],
+    // BOUNDED_BELOW | BOUNDED_ABOVE | LOGARITHMIC | DEFAULT_MIDDLE. LADSPA cannot express the
+    // default of 50 mm (DEFAULT_MIDDLE of the log range is 71 mm); ClearVoice always sets the
+    // control and an unconnected port means 50.
+    PortRangeHint {
+        hint_descriptor: 211,
+        lower_bound: 10.0,
+        upper_bound: 500.0,
+    },
+];
+
+// Two-microphone beamformer, a bit-exact port of WebRTC 0.3.1's `NonlinearBeamformer` and the
+// APM path around it (see `crate::beamformer`): left and right in, one channel out, 480 samples
+// late. Not a noise model: no PluginSpec, so `models()` and `backend_factory` never see it.
+// Fixed local LADSPA ID 0xC1EA0A; the sample rate comes from instantiate and must be 48000.
+// There is no `deactivate`: PipeWire pauses and resumes a node with deactivate + activate, and
+// the reference never re-initializes its processing module on a pause, so the state carries over.
+static BEAMFORMER_DESCRIPTOR: Descriptor = Descriptor {
+    unique_id: 0x00C1_EA0A,
+    label: c"clearvoice_beamformer".as_ptr(),
+    properties: 0,
+    name: c"ClearVoice Beamformer".as_ptr(),
+    maker: c"ClearVoice".as_ptr(),
+    copyright: c"None".as_ptr(),
+    port_count: 4,
+    port_descriptors: BEAMFORMER_PORT_DESCRIPTORS.as_ptr(),
+    port_names: BEAMFORMER_PORT_NAMES.as_ptr(),
+    port_range_hints: BEAMFORMER_PORT_HINTS.as_ptr(),
+    implementation_data: ptr::null_mut(),
+    instantiate: Some(beamformer_instantiate),
+    connect_port: Some(beamformer_connect_port),
+    activate: Some(beamformer_activate),
+    run: Some(beamformer_run),
+    run_adding: None,
+    set_run_adding_gain: None,
+    deactivate: None,
+    cleanup: Some(beamformer_cleanup),
+};
+
 // The index order is ABI: append new descriptors at the end.
-static DESCRIPTORS: [&Descriptor; 7] = [
+static DESCRIPTORS: [&Descriptor; 8] = [
     &DFN_DESCRIPTOR,
     &FASTENHANCER_B_DESCRIPTOR,
     &FASTENHANCER_S_DESCRIPTOR,
@@ -336,6 +386,7 @@ static DESCRIPTORS: [&Descriptor; 7] = [
     &DFN_INT8_DESCRIPTOR,
     &DFN_NPU_DESCRIPTOR,
     &VOICE_DESCRIPTOR,
+    &BEAMFORMER_DESCRIPTOR,
 ];
 
 /// The noise models among `DESCRIPTORS`: the ones with a `PluginSpec`.
@@ -583,6 +634,92 @@ unsafe extern "C" fn voice_cleanup(handle: LadspaHandle) {
     }
 }
 
+struct BeamformerInstance {
+    beamformer: Box<Beamformer>,
+    /// In FL, In FR, Out, Mic spacing (mm).
+    ports: [*mut LadspaData; 4],
+}
+
+unsafe extern "C" fn beamformer_instantiate(
+    _descriptor: *const Descriptor,
+    sample_rate: c_ulong,
+) -> LadspaHandle {
+    if sample_rate != 48_000 {
+        // ClearVoice pins `audio.rate = 48000` in the filter-chain args, so this never fires in
+        // practice. There is no fallback: a refused instantiate fails the echo stage's start.
+        eprintln!(
+            "clearvoice-ladspa fatal label=clearvoice_beamformer reason=unsupported sample rate {sample_rate}"
+        );
+        return ptr::null_mut();
+    }
+    Box::into_raw(Box::new(BeamformerInstance {
+        beamformer: Beamformer::new(),
+        ports: [ptr::null_mut(); 4],
+    }))
+    .cast()
+}
+
+unsafe extern "C" fn beamformer_connect_port(
+    handle: LadspaHandle,
+    port: c_ulong,
+    data: *mut LadspaData,
+) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `beamformer_instantiate` and remains host-owned.
+    let instance = unsafe { &mut *handle.cast::<BeamformerInstance>() };
+    if let Some(slot) = usize::try_from(port)
+        .ok()
+        .and_then(|port| instance.ports.get_mut(port))
+    {
+        *slot = data;
+    }
+}
+
+/// Reads the spacing. A re-activation with the same spacing continues the stream; a different
+/// one restarts it (`Beamformer::set_spacing_mm`). The control is not read in `run`.
+unsafe extern "C" fn beamformer_activate(handle: LadspaHandle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `beamformer_instantiate` and remains host-owned.
+    let instance = unsafe { &mut *handle.cast::<BeamformerInstance>() };
+    let spacing = if instance.ports[3].is_null() {
+        DEFAULT_SPACING_MM
+    } else {
+        // SAFETY: control ports point to one LADSPA_Data supplied by the host.
+        unsafe { instance.ports[3].read() }
+    };
+    instance.beamformer.set_spacing_mm(spacing);
+}
+
+unsafe extern "C" fn beamformer_run(handle: LadspaHandle, sample_count: c_ulong) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a non-null LADSPA handle was allocated by `beamformer_instantiate` and remains host-owned.
+    let instance = unsafe { &mut *handle.cast::<BeamformerInstance>() };
+    let [in_left, in_right, out, _] = instance.ports;
+    let Ok(count) = usize::try_from(sample_count) else {
+        return;
+    };
+    if in_left.is_null() || in_right.is_null() || out.is_null() {
+        return;
+    }
+    // SAFETY: connected audio ports point to `sample_count` samples supplied by the host;
+    // `process_raw` reads the inputs before it writes the output, so in-place hosts that alias
+    // them are fine.
+    unsafe { instance.beamformer.process_raw(in_left, in_right, out, count) };
+}
+
+unsafe extern "C" fn beamformer_cleanup(handle: LadspaHandle) {
+    if !handle.is_null() {
+        // SAFETY: this consumes the unique Box created by `beamformer_instantiate`.
+        drop(unsafe { Box::from_raw(handle.cast::<BeamformerInstance>()) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,7 +838,7 @@ mod tests {
         let exported_ptr = ladspa_descriptor(0);
         assert!(!exported_ptr.is_null());
         let exported = unsafe { &*exported_ptr };
-        assert!(ladspa_descriptor(7).is_null());
+        assert!(ladspa_descriptor(8).is_null());
         assert_eq!(
             models().collect::<Vec<_>>(),
             [
@@ -850,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_dynamics_descriptor_is_the_last_export_and_limits_with_studio_voice() {
+    fn voice_dynamics_descriptor_is_exported_and_limits_with_studio_voice() {
         let descriptor_ptr = ladspa_descriptor(6);
         assert!(!descriptor_ptr.is_null());
         let voice = unsafe { &*descriptor_ptr };
@@ -1000,6 +1137,142 @@ mod tests {
         assert_eq!(observed, (0, 12.5f32.to_bits()));
         unsafe {
             cleanup(handle);
+        }
+    }
+
+    #[test]
+    fn beamformer_descriptor_is_the_last_export_and_runs_the_port() {
+        let descriptor_ptr = ladspa_descriptor(7);
+        assert!(!descriptor_ptr.is_null());
+        assert!(ladspa_descriptor(8).is_null());
+        let beamformer = unsafe { &*descriptor_ptr };
+        assert_eq!(beamformer.unique_id, 0x00C1_EA0A);
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(beamformer.label) }.to_bytes(),
+            b"clearvoice_beamformer"
+        );
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(beamformer.name) }.to_bytes(),
+            b"ClearVoice Beamformer"
+        );
+        assert_eq!(beamformer.properties, 0);
+        assert_eq!(beamformer.port_count, 4);
+        // Audio in x2, audio out, control in.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(beamformer.port_descriptors, 4) },
+            [9, 9, 10, 5]
+        );
+        let names = unsafe { std::slice::from_raw_parts(beamformer.port_names, 4) };
+        let names: Vec<&[u8]> = names
+            .iter()
+            .map(|name| unsafe { std::ffi::CStr::from_ptr(*name) }.to_bytes())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                b"In FL".as_slice(),
+                b"In FR",
+                b"Out",
+                b"Mic spacing (mm)"
+            ]
+        );
+        // BOUNDED_BELOW | BOUNDED_ABOVE | LOGARITHMIC | DEFAULT_MIDDLE, 10-500 mm.
+        let hints = unsafe { std::slice::from_raw_parts(beamformer.port_range_hints, 4) };
+        assert_eq!(hints[3].hint_descriptor, 0x1 | 0x2 | 0x10 | 0xC0);
+        assert_eq!((hints[3].lower_bound, hints[3].upper_bound), (10.0, 500.0));
+        // No state is dropped when PipeWire pauses and resumes the node.
+        assert!(beamformer.deactivate.is_none());
+        // Not a noise model.
+        assert!(models().all(|model| !model.contains("beamformer")));
+        assert!(backend_factory("clearvoice_beamformer").is_none());
+
+        // ClearVoice always runs 48 kHz; anything else is refused.
+        assert!(unsafe { beamformer_instantiate(descriptor_ptr, 44_100) }.is_null());
+        assert!(unsafe { beamformer_instantiate(descriptor_ptr, 96_000) }.is_null());
+
+        let mut state = 7u32;
+        let mut noise = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        let input: Vec<(f32, f32)> = (0..480 * 12)
+            .map(|n| {
+                let source = 0.3 * noise() * ((n / 480 % 3) as f32 / 2.0);
+                (source + 0.05 * noise(), source + 0.05 * noise())
+            })
+            .collect();
+        let expected = |spacing_mm: f32| {
+            let mut direct = Beamformer::new();
+            direct.set_spacing_mm(spacing_mm);
+            let (left, right): (Vec<f32>, Vec<f32>) = input.iter().copied().unzip();
+            let mut out = vec![0.0f32; left.len()];
+            direct.process(&left, &right, &mut out);
+            out
+        };
+
+        let mut left: Vec<f32> = input.iter().map(|s| s.0).collect();
+        let right: Vec<f32> = input.iter().map(|s| s.1).collect();
+        let mut out = vec![0.0f32; left.len()];
+        let mut spacing_value = 75.0f32;
+        let spacing: *mut f32 = &mut spacing_value;
+        let handle = unsafe { beamformer_instantiate(descriptor_ptr, 48_000) };
+        assert!(!handle.is_null());
+        unsafe {
+            beamformer_connect_port(handle, 0, left.as_mut_ptr());
+            beamformer_connect_port(handle, 1, right.as_ptr().cast_mut());
+            beamformer_connect_port(handle, 2, out.as_mut_ptr());
+            beamformer_connect_port(handle, 3, spacing);
+            beamformer_connect_port(handle, 4, ptr::null_mut());
+            beamformer_activate(handle);
+        }
+        // Runs of 4 frames apart; the spacing control is only read by `activate`.
+        let reference = expected(75.0);
+        let (in_left, in_right, in_out) = (left.clone(), right.clone(), out.as_mut_ptr());
+        for run in 0..3 {
+            unsafe {
+                beamformer_connect_port(handle, 0, in_left.as_ptr().add(run * 1920).cast_mut());
+                beamformer_connect_port(handle, 1, in_right.as_ptr().add(run * 1920).cast_mut());
+                beamformer_connect_port(handle, 2, in_out.add(run * 1920));
+                if run == 1 {
+                    spacing.write(20.0);
+                }
+                beamformer_run(handle, 1920);
+            }
+        }
+        assert!(out == reference, "spacing changes after activate are ignored");
+        assert!(out[..480].iter().all(|s| *s == 0.0));
+
+        // Re-activation with the changed control restarts the stream at the new spacing.
+        let mut restarted = vec![0.0f32; 1920];
+        unsafe {
+            beamformer_connect_port(handle, 0, in_left.as_ptr().cast_mut());
+            beamformer_connect_port(handle, 1, in_right.as_ptr().cast_mut());
+            beamformer_connect_port(handle, 2, restarted.as_mut_ptr());
+            beamformer_activate(handle);
+            beamformer_run(handle, 1920);
+        }
+        assert!(restarted[..480].iter().all(|s| *s == 0.0));
+        assert!(restarted[..] == expected(20.0)[..1920]);
+
+        // An in-place run (output aliasing the left input), as LADSPA hosts may do.
+        unsafe {
+            spacing.write(75.0);
+            beamformer_connect_port(handle, 0, left.as_mut_ptr());
+            beamformer_connect_port(handle, 1, right.as_ptr().cast_mut());
+            beamformer_connect_port(handle, 2, left.as_mut_ptr());
+            beamformer_activate(handle);
+            beamformer_run(handle, left.len() as c_ulong);
+        }
+        assert!(left == reference);
+
+        unsafe {
+            beamformer_connect_port(handle, 2, ptr::null_mut());
+            beamformer_run(handle, 480);
+            beamformer_cleanup(handle);
+            beamformer_run(ptr::null_mut(), 0);
+            beamformer_activate(ptr::null_mut());
+            beamformer_connect_port(ptr::null_mut(), 0, ptr::null_mut());
+            beamformer_cleanup(ptr::null_mut());
         }
     }
 }

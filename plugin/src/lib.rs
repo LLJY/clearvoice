@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod beamformer;
 pub mod engine;
 pub mod ladspa;
 pub mod voice;
