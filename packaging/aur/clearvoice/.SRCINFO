@@ -1,6 +1,6 @@
 pkgbase = clearvoice
 	pkgdesc = PipeWire virtual microphone with DeepFilterNet noise cancellation (CPU or AMD XDNA2 NPU), beamforming and echo cancellation (tray app)
-	pkgver = 1.0.3
+	pkgver = 1.0.4
 	pkgrel = 1
 	url = https://github.com/LLJY/clearvoice
 	install = clearvoice.install
@@ -27,7 +27,7 @@ pkgbase = clearvoice
 	conflicts = clearvoice-git
 	options = !lto
 	options = !debug
-	source = clearvoice-1.0.3.tar.gz::https://github.com/LLJY/clearvoice/archive/refs/tags/v1.0.3.tar.gz
-	sha256sums = 22eb67a8127b317a0b712cda18b9fb34255a3dccbc38e6fcfa84a269dd64dfeb
+	source = clearvoice-1.0.4.tar.gz::https://github.com/LLJY/clearvoice/archive/refs/tags/v1.0.4.tar.gz
+	sha256sums = SKIP
 
 pkgname = clearvoice
