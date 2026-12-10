@@ -239,7 +239,7 @@ def test_mic_spacing_is_clamped_and_pre_1_0_settings_carry_over():
     assert speakers == {"enabled": True, "options": {"framework-13-pro": {"virtual-bass": True}}}
 
 
-def test_echo_stage_chains_native_beamformer_into_stock_aec3():
+def test_echo_stage_runs_stock_aec3_before_the_native_beamformer():
     plugin = "/usr/lib/clearvoice/ladspa/libclearvoice_ladspa.so"
     both = clearvoice._pw_conf_echo_stage(
         "mic", aec=True, beamformer_plugin=plugin, mic_spacing_mm=60
@@ -262,8 +262,10 @@ def test_echo_stage_chains_native_beamformer_into_stock_aec3():
     for conf in (both, bf_only, aec_only):
         assert conf.count('target.object = "mic"') == 1
         assert conf.count("media.class      = Audio/Source") == 1
-    assert 'node.name = "clearvoice_bf_out"' in both
-    assert both.count("audio.position = [ MONO ]") == 3
+    # AEC3 hands both echo-cancelled channels to the beamformer on a private stream.
+    assert 'node.name = "clearvoice_ec_out"' in both
+    assert "media.class = Stream/Output/Audio" in both
+    assert both.count("audio.position = [ MONO ]") == 1
     assert "libpipewire-module-echo-cancel" not in bf_only
     assert "libpipewire-module-filter-chain" not in aec_only
     assert "MONO" not in aec_only
@@ -1346,13 +1348,14 @@ def _active_beamforming_manager():
     return manager
 
 
-def test_echo_stage_links_mic_through_beamformer_then_aec3():
+def test_echo_stage_links_mic_through_aec3_then_beamformer():
     manager = _active_beamforming_manager()
     manager.config["echo_cancellation"]["enabled"] = True
     assert manager._aec_link_pairs() == [
-        ("mic:capture_FL", "clearvoice_bf_capture:input_FL"),
-        ("mic:capture_FR", "clearvoice_bf_capture:input_FR"),
-        ("clearvoice_bf_out:output_MONO", "clearvoice_ec_capture:input_MONO"),
+        ("mic:capture_FL", "clearvoice_ec_capture:input_FL"),
+        ("mic:capture_FR", "clearvoice_ec_capture:input_FR"),
+        ("clearvoice_ec_out:output_FL", "clearvoice_bf_capture:input_FL"),
+        ("clearvoice_ec_out:output_FR", "clearvoice_bf_capture:input_FR"),
         ("alsa_output.physical:monitor_FL", "clearvoice_ec_sink:input_FL"),
         ("alsa_output.physical:monitor_FR", "clearvoice_ec_sink:input_FR"),
     ]

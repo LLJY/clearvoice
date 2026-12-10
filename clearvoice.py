@@ -1727,11 +1727,11 @@ def _pw_conf_echo_stage(
     source_desc: str = EC_SOURCE_DESC,
     is_intermediate: bool = False,
 ) -> str:
-    """Build the echo stage: the native beamformer and/or WebRTC AEC3.
+    """Build the echo stage: WebRTC AEC3 and/or the native beamformer.
 
-    *beamformer_plugin* (the ClearVoice LADSPA plugin) adds the beamformer, which turns the
-    mic's FL/FR into mono. *aec* adds PipeWire's echo-cancel module with its stock WebRTC
-    (AEC3) plugin, after the beamformer or on the mic. The last stage owns the output source.
+    *aec* adds PipeWire's echo-cancel module with its stock WebRTC (AEC3) plugin on the mic's
+    channels. *beamformer_plugin* (the ClearVoice LADSPA plugin) adds the beamformer after it,
+    turning FL/FR into mono. The last stage owns the output source.
     """
     target_line = f'target.object = "{target_source}"' if target_source else ""
     restore_props = "state.restore-props = false" if not is_intermediate else ""
@@ -1742,16 +1742,52 @@ def _pw_conf_echo_stage(
         f"                {'priority.session = 0' if is_intermediate else ''}\n"
         f"                {restore_props}\n"
     )
-    mono = "                audio.position = [ MONO ]\n"
 
     modules = ""
-    if beamformer_plugin:
-        bf_output = (
-            '                node.name = "clearvoice_bf_out"\n'
+    if aec:
+        aec_args = " ".join(
+            [
+                "webrtc.noise_suppression=false",
+                "webrtc.high_pass_filter=false",
+                "webrtc.gain_control=false",
+                "webrtc.voice_detection=false",
+                "webrtc.transient_suppression=false",
+            ]
+        )
+        # Echo is cancelled on both mic channels (linear, per channel) before the beamformer.
+        aec_output = (
+            '                node.name = "clearvoice_ec_out"\n'
+            "                media.class = Stream/Output/Audio\n"
             "                node.autoconnect = false\n"
-            if aec
+            if beamformer_plugin
             else source_props
         )
+        modules += (
+            "    { name = libpipewire-module-echo-cancel\n"
+            "        args = {\n"
+            "            monitor.mode = true\n"
+            "            library.name = aec/libspa-aec-webrtc\n"
+            f'            aec.args     = "{aec_args}"\n'
+            "            capture.props = {\n"
+            '                node.name = "clearvoice_ec_capture"\n'
+            "                node.autoconnect = false\n"
+            f"                {target_line}\n"
+            "            }\n"
+            "            source.props = {\n"
+            f"{aec_output}"
+            "            }\n"
+            "            sink.props = {\n"
+            '                node.name = "clearvoice_ec_sink"\n'
+            "                node.autoconnect = false\n"
+            "            }\n"
+            "            playback.props = {\n"
+            '                node.name    = "clearvoice_ec_playback"\n'
+            "                node.passive = true\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+        )
+    if beamformer_plugin:
         modules += (
             "    { name = libpipewire-module-filter-chain\n"
             "        args = {\n"
@@ -1776,53 +1812,15 @@ def _pw_conf_echo_stage(
             '                node.name = "clearvoice_bf_capture"\n'
             "                node.autoconnect = false\n"
             "                node.passive = true\n"
-            f"                {target_line}\n"
+            f"                {'' if aec else target_line}\n"
             "                audio.channels = 2\n"
             "                audio.position = [ FL FR ]\n"
             "                stream.dont-remix = true\n"
             "            }\n"
             "            playback.props = {\n"
-            f"{bf_output}"
-            "                audio.channels = 1\n"
-            f"{mono}"
-            "            }\n"
-            "        }\n"
-            "    }\n"
-        )
-    if aec:
-        aec_args = " ".join(
-            [
-                "webrtc.noise_suppression=false",
-                "webrtc.high_pass_filter=false",
-                "webrtc.gain_control=false",
-                "webrtc.voice_detection=false",
-                "webrtc.transient_suppression=false",
-            ]
-        )
-        after_beamformer = beamformer_plugin is not None
-        modules += (
-            "    { name = libpipewire-module-echo-cancel\n"
-            "        args = {\n"
-            "            monitor.mode = true\n"
-            "            library.name = aec/libspa-aec-webrtc\n"
-            f'            aec.args     = "{aec_args}"\n'
-            "            capture.props = {\n"
-            '                node.name = "clearvoice_ec_capture"\n'
-            "                node.autoconnect = false\n"
-            f"{mono if after_beamformer else ''}"
-            f"                {'' if after_beamformer else target_line}\n"
-            "            }\n"
-            "            source.props = {\n"
             f"{source_props}"
-            f"{mono if after_beamformer else ''}"
-            "            }\n"
-            "            sink.props = {\n"
-            '                node.name = "clearvoice_ec_sink"\n'
-            "                node.autoconnect = false\n"
-            "            }\n"
-            "            playback.props = {\n"
-            '                node.name    = "clearvoice_ec_playback"\n'
-            "                node.passive = true\n"
+            "                audio.channels = 1\n"
+            "                audio.position = [ MONO ]\n"
             "            }\n"
             "        }\n"
             "    }\n"
@@ -1879,7 +1877,7 @@ class PipelineManager:
     """Manages the ClearVoice audio processing pipeline.
 
     Spawns up to three PipeWire client processes:
-      1. echo stage    (beamformer / AEC3)   → optional intermediate source
+      1. echo stage    (AEC3 → beamformer)   → optional intermediate source
       2. filter-chain   (DeepFilterNet)       → virtual mic
       3. speaker-chain  (FIR / dynamics)     → virtual sink for speakers
     """
@@ -2547,13 +2545,16 @@ class PipelineManager:
         if not self.ec_needed or not self._base_mic_node:
             return []
         source = self._base_mic_node
-        first = "clearvoice_bf_capture" if self.bf_enabled else "clearvoice_ec_capture"
+        first = "clearvoice_ec_capture" if self.aec_enabled else "clearvoice_bf_capture"
         pairs = [
             (f"{source}:capture_FL", f"{first}:input_FL"),
             (f"{source}:capture_FR", f"{first}:input_FR"),
         ]
         if self.bf_enabled and self.aec_enabled:
-            pairs.append(("clearvoice_bf_out:output_MONO", "clearvoice_ec_capture:input_MONO"))
+            pairs += [
+                ("clearvoice_ec_out:output_FL", "clearvoice_bf_capture:input_FL"),
+                ("clearvoice_ec_out:output_FR", "clearvoice_bf_capture:input_FR"),
+            ]
         if self.aec_enabled:
             # The speaker chain's own monitor carries its unprocessed input; the
             # physical sink's monitor carries what the speakers actually play.
@@ -3003,7 +3004,7 @@ class PipelineManager:
         final_node = VIRTUAL_MIC_NAME
 
         try:
-            # ── Stage 1: echo stage (beamformer / AEC3) ──
+            # ── Stage 1: echo stage (AEC3 → beamformer) ──
             if source and self.ec_needed:
                 if self.nc_enabled:
                     ec_out_name = EC_SOURCE_NAME
